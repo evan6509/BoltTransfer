@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     if: github.event.pull_request.merged == true
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.package.outputs.tag }}

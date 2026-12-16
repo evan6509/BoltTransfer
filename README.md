@@ -20,7 +20,7 @@ Incomplete transfers occupy space inside hidden `.bolttransfer-<id>.partial` dir
 
 ## Build and check
 
-Open `Package.swift` in Xcode, or run these commands in this folder on a Mac with Xcode and Swift 5.10 or later.
+Open `Package.swift` in Xcode, or run these commands in this folder on a Mac with Xcode 27.
 
 ```sh
 swift test
