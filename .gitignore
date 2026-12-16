@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+dist/
+.DS_Store
+*.xcuserstate
+
+# Local design brief
+/BoltTransfer_Project_Design.docx

@@ -1,0 +1,287 @@
+import Foundation
+import CryptoKit
+
+enum Request {
+    case pair(name: String, code: String)
+    case receive(name: String, manifest: Manifest)
+    case benchmark(name: String)
+}
+
+enum Decision {
+    case allow, save(URL), deny
+}
+
+enum TransferOperation {
+    case send([URL]), receive, benchmark
+    var outgoing: Bool {
+        if case .receive = self { return false }
+        return true
+    }
+}
+
+struct Status {
+    var label: String
+    var completed: Int64 = 0
+    var total: Int64 = 0
+    var rate: Double = 0
+    var detail: String = ""
+}
+
+struct Outcome {
+    let title: String
+    let peer: String
+    let bytes: Int64
+    let rate: Double
+    let elapsed: Double
+    let destination: URL?
+    let benchmark: Bool
+    let resumed: Int64
+}
+
+private struct Hello: Codable {
+    let name: String
+    let transports: [String]
+    let benchmark: Bool
+}
+
+private struct Offer: Codable {
+    let id: String
+    let manifest: Manifest
+}
+
+final class Session {
+    static let testSize: Int64 = 1 << 30
+    private let wire: Wire
+    private let name: String
+    private let ask: (Request) -> Decision
+    private let update: (Status) -> Void
+    private var peer = ""
+    private var start: TimeInterval = 0
+    private var last: TimeInterval = 0
+    private var activeTime: TimeInterval = 0
+    private var resumed: Int64 = 0
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    init(wire: Wire, name: String, ask: @escaping (Request) -> Decision, update: @escaping (Status) -> Void) {
+        self.wire = wire
+        self.name = name
+        self.ask = ask
+        self.update = update
+    }
+
+    func run(_ operation: TransferOperation) throws -> Outcome {
+        defer { wire.cancel() }
+        do {
+            update(Status(label: "Connecting securely…"))
+            let code = try wire.start()
+            let benchmark: Bool
+            if operation.outgoing {
+                if case .benchmark = operation { benchmark = true } else { benchmark = false }
+                try wire.put(.hello, Hello(name: name, transports: ["tcp-tls-1"], benchmark: benchmark))
+                let reply: Hello = try wire.get(.hello)
+                guard reply.transports == ["tcp-tls-1"], reply.benchmark == benchmark else {
+                    throw BoltError("Incompatible transport.")
+                }
+                peer = reply.name
+            } else {
+                let hello: Hello = try wire.get(.hello)
+                guard hello.transports.contains("tcp-tls-1") else { throw BoltError("Incompatible transport.") }
+                peer = hello.name
+                benchmark = hello.benchmark
+                try wire.put(.hello, Hello(name: name, transports: ["tcp-tls-1"], benchmark: benchmark))
+            }
+            guard Manifest.safeName(peer) else { throw BoltError("Invalid device name.") }
+            guard case .allow = ask(.pair(name: peer, code: code)) else {
+                throw BoltError("Pairing declined.")
+            }
+            update(Status(label: "Waiting for \(peer) to confirm…"))
+            try wire.signal(.paired)
+            try wire.expect(.paired)
+            start = now
+            if benchmark { return try measure(sending: operation.outgoing) }
+            if case .send(let urls) = operation {
+                update(Status(label: "Preparing files…"))
+                let selection = try Selection.scan(urls, check: wire.check)
+                let manifest = selection.manifest
+                try wire.put(.offer, Offer(id: try manifest.transferID(), manifest: manifest))
+                update(Status(label: "Waiting for approval…", total: manifest.total, detail: manifest.title))
+                try wire.expect(.accept)
+                return try transfer(manifest, selection: selection, destination: nil)
+            }
+            update(Status(label: "Waiting for file list…"))
+            let offer: Offer = try wire.get(.offer)
+            try offer.manifest.validate()
+            guard try offer.id == offer.manifest.transferID() else { throw BoltError("File list mismatch.") }
+            guard case .save(let folder) = ask(.receive(name: peer, manifest: offer.manifest)) else {
+                throw BoltError("Transfer declined.")
+            }
+            try wire.check()
+            update(Status(label: "Checking destination…"))
+            let destination = try Destination(offer.manifest, in: folder)
+            try wire.signal(.accept)
+            return try transfer(offer.manifest, selection: nil, destination: destination)
+        } catch {
+            let message = (error as? BoltError)?.message ?? "The other Mac couldn’t complete the transfer."
+            try? wire.send(.failure, Data(message.utf8.prefix(1024)))
+            throw error
+        }
+    }
+
+    private func transfer(_ manifest: Manifest, selection: Selection?, destination: Destination?) throws -> Outcome {
+        start = now
+        var completed: Int64 = 0
+        let total = manifest.total
+        update(Status(label: "Starting transfer…", total: total))
+        for item in manifest.files {
+            try wire.check()
+            if let selection {
+                try sendFile(item, selection: selection, completed: completed, total: total)
+            } else if let destination {
+                try receiveFile(item, destination: destination, completed: completed, total: total)
+            }
+            completed += item.size
+        }
+        try wire.check()
+        var result: URL?
+        if let destination {
+            result = try destination.publish()
+            try wire.signal(.done)
+            try? wire.expect(.receipt)
+        } else {
+            try wire.expect(.done)
+            try wire.signal(.receipt)
+        }
+        return Outcome(title: manifest.title, peer: peer, bytes: total,
+                       rate: Double(total - resumed) / max(0.001, activeTime),
+                       elapsed: now - start, destination: result, benchmark: false, resumed: resumed)
+    }
+
+    private func sendFile(_ item: Entry, selection: Selection, completed: Int64, total: Int64) throws {
+        let file = try selection.source(item)
+        defer { try? file.close() }
+        let offset: Int64 = try wire.get(.offset)
+        guard (0...item.size).contains(offset) else { throw BoltError("Invalid resume position.") }
+        resumed += offset
+        var hash = SHA256()
+        if offset > 0 {
+            try hashBytes(file, count: offset, hash: &hash, label: "Checking previous data…", detail: item.path)
+        }
+        let began = now
+        var position = offset
+        while position < item.size {
+            try wire.check()
+            try autoreleasepool {
+                let data = try readBlock(file, remaining: item.size - position)
+                hash.update(data: data)
+                try wire.send(.payload, data)
+                position += Int64(data.count)
+            }
+            report("Sending", completed + position, total, began, item.path)
+        }
+        activeTime += now - began
+        try selection.verifySource(file, item)
+        try wire.send(.digest, Data(hash.finalize()))
+        update(Status(label: "Verifying on \(peer)…", completed: completed + item.size, total: total, detail: item.path))
+        try wire.expect(.verified)
+    }
+
+    private func receiveFile(_ item: Entry, destination: Destination, completed: Int64, total: Int64) throws {
+        let file = try destination.partial(item)
+        defer { try? file.close() }
+        let offset = destination.offsets[item.path, default: 0]
+        resumed += offset
+        try wire.put(.offset, offset)
+        if offset > 0 {
+            update(Status(label: "Resuming…", completed: completed + offset, total: total, detail: item.path))
+        }
+        var position = offset
+        var began: TimeInterval?
+        while position < item.size {
+            if began == nil && offset == 0 { began = now }
+            try autoreleasepool {
+                let block = try wire.read(.payload)
+                if began == nil { began = now }
+                guard !block.isEmpty, block.count <= item.size - position else { throw BoltError("Invalid data length.") }
+                try file.write(contentsOf: block)
+                position += Int64(block.count)
+            }
+            report("Receiving", completed + position, total, began ?? now, item.path)
+        }
+        if let began { activeTime += now - began }
+        let expected = try wire.read(.digest)
+        try file.synchronize()
+        try file.seek(toOffset: 0)
+        var hash = SHA256()
+        try hashBytes(file, count: item.size, hash: &hash, label: "Verifying SHA-256…", detail: item.path)
+        guard Data(hash.finalize()) == expected else {
+            try file.truncate(atOffset: 0)
+            throw BoltError("SHA-256 verification failed. Retry to resend the damaged file.")
+        }
+        try wire.signal(.verified)
+    }
+
+    private func hashBytes(_ file: FileHandle, count: Int64, hash: inout SHA256, label: String, detail: String) throws {
+        var position: Int64 = 0
+        let began = now
+        while position < count {
+            try wire.check()
+            try autoreleasepool {
+                let block = try readBlock(file, remaining: count - position)
+                hash.update(data: block)
+                position += Int64(block.count)
+            }
+            if now - last > 0.1 {
+                last = now
+                update(Status(label: label, completed: position, total: count,
+                              rate: Double(position) / max(0.001, now - began), detail: detail))
+            }
+        }
+    }
+
+    private func readBlock(_ file: FileHandle, remaining: Int64) throws -> Data {
+        guard let block = try file.read(upToCount: min(TCPWire.chunk, Int(remaining))), !block.isEmpty else {
+            throw BoltError("The file ended unexpectedly.")
+        }
+        return block
+    }
+
+    private func report(_ label: String, _ completed: Int64, _ total: Int64, _ began: TimeInterval, _ detail: String) {
+        guard now - last > 0.1 || completed == total else { return }
+        last = now
+        let rate = Double(completed - resumed) / max(0.001, activeTime + now - began)
+        update(Status(label: label, completed: completed, total: total, rate: rate, detail: detail))
+    }
+
+    private func measure(sending: Bool) throws -> Outcome {
+        if sending {
+            update(Status(label: "Waiting for approval…"))
+            try wire.expect(.accept)
+        } else {
+            guard case .allow = ask(.benchmark(name: peer)) else { throw BoltError("Link test declined.") }
+            try wire.signal(.accept)
+        }
+        let block = Data(repeating: 0x5a, count: TCPWire.chunk)
+        start = now
+        var completed: Int64 = 0
+        while completed < Self.testSize {
+            try autoreleasepool {
+                if sending { try wire.send(.payload, block) }
+                else {
+                    guard try wire.read(.payload).count == block.count else { throw BoltError("Invalid test block.") }
+                }
+            }
+            completed += Int64(block.count)
+            report("Testing link", completed, Self.testSize, start, "TLS 1.3 · One TCP stream")
+        }
+        if sending {
+            try wire.expect(.done)
+            try wire.signal(.receipt)
+        } else {
+            try wire.signal(.done)
+            try wire.expect(.receipt)
+        }
+        let elapsed = now - start
+        return Outcome(title: "Link test", peer: peer, bytes: completed, rate: Double(completed) / elapsed,
+                       elapsed: elapsed, destination: nil, benchmark: true, resumed: 0)
+    }
+}

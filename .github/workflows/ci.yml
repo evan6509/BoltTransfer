@@ -1,0 +1,23 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [main, codex/development]
+  pull_request:
+    branches: [main, codex/development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test, package and verify the Apple Silicon app
+        run: Scripts/check-release.sh

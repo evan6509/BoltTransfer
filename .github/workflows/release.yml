@@ -1,0 +1,79 @@
+name: Release on merge
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-releases
+  queue: max
+
+jobs:
+  build:
+    if: github.event.pull_request.merged == true
+    runs-on: macos-15
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+    steps:
+      # Only use code already integrated into main, never the PR head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the exact merged revision
+        env:
+          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          git merge-base --is-ancestor "$MERGED_SHA" HEAD
+          git checkout --detach "$MERGED_SHA"
+      - name: Test, package and verify
+        id: package
+        run: Scripts/check-release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            dist/BoltTransfer.zip
+            dist/BoltTransfer.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - name: Publish GitHub release with both files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum -c BoltTransfer.zip.sha256
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              echo "$TAG was already published."
+              exit 0
+            fi
+            test "$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)" = "$MERGED_SHA"
+          else
+            gh release create "$TAG" --draft --target "$MERGED_SHA" --title "BoltTransfer $TAG" \
+              --notes "Apple Silicon, macOS 14 or later. Ad-hoc signed and not notarized." --generate-notes
+          fi
+          gh release upload "$TAG" BoltTransfer.zip BoltTransfer.zip.sha256 --clobber
+          gh release edit "$TAG" --draft=false

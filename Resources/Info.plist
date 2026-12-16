@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.evanchubbuck.BoltTransfer</string>
+    <key>CFBundleName</key><string>BoltTransfer</string>
+    <key>CFBundleDisplayName</key><string>BoltTransfer</string>
+    <key>CFBundleExecutable</key><string>BoltTransfer</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>BoltTransfer.icns</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Find nearby Macs and transfer files over Thunderbolt Bridge or the Ethernet connection you select.</string>
+    <key>NSBonjourServices</key><array><string>_bolttransfer._tcp</string></array>
+</dict></plist>
