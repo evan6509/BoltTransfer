@@ -36,11 +36,29 @@ enum Hardware {
         }.sorted()
     }
 
-    static func candidates(_ route: Route, interfaces: [NWInterface]) -> [NWInterface] {
+    // A direct link can have only link-local addresses and no default route.
+    // NWPathMonitor may omit it even from a wired-only monitor. Parsing a
+    // scoped address obtains the corresponding NWInterface without a socket.
+    static func activeInterface(named name: String, read: (String) -> [String: Any]? = {
+        SCDynamicStoreCopyValue(nil, $0 as CFString) as? [String: Any]
+    }) -> NWInterface? {
+        let prefix = "State:/Network/Interface/\(name)"
+        guard read("\(prefix)/Link")?["Active"] as? Bool == true else { return nil }
+        for family in ["IPv4", "IPv6"] {
+            guard let addresses = read("\(prefix)/\(family)")?["Addresses"] as? [String] else { continue }
+            for address in addresses {
+                let scoped = "\(address)%\(name)"
+                let interface = IPv4Address(scoped)?.interface ?? IPv6Address(scoped)?.interface
+                if let interface, interface.name == name { return interface }
+            }
+        }
+        return nil
+    }
+
+    static func candidates(_ route: Route, interfaces: [NWInterface], verifiedBridges: [String] = bridges()) -> [NWInterface] {
         switch route {
         case .thunderbolt:
-            let allowed = bridges()
-            return interfaces.filter { allowed.contains($0.name) && ($0.type == .wiredEthernet || $0.type == .other) }
+            return interfaces.filter { verifiedBridges.contains($0.name) && ($0.type == .wiredEthernet || $0.type == .other) }
         case .ethernet:
             return interfaces.filter {
                 $0.type == .wiredEthernet && $0.name.hasPrefix("en") && !isThunderboltPort($0.name)
@@ -89,9 +107,12 @@ final class Discovery: ObservableObject {
     }
 
     private func refresh() {
-        let interfaces = [wired, monitor].flatMap { $0.currentPath.availableInterfaces }
-        let available = Hardware.candidates(route, interfaces: interfaces)
-        let configured = route == .ethernet || !Hardware.bridges().isEmpty
+        let bridges = route == .thunderbolt ? Hardware.bridges() : []
+        let interfaces = route == .thunderbolt
+            ? bridges.compactMap { Hardware.activeInterface(named: $0) }
+            : [wired, monitor].flatMap { $0.currentPath.availableInterfaces }
+        let available = Hardware.candidates(route, interfaces: interfaces, verifiedBridges: bridges)
+        let configured = route == .ethernet || !bridges.isEmpty
         if configured != self.configured { self.configured = configured }
         if let active, available.contains(active) { return }
         if active != nil { stop() }
