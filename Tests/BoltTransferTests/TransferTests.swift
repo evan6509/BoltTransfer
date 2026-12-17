@@ -162,7 +162,11 @@ extension TransferTests {
 
 extension TransferTests {
     func testScopedBonjour() throws {
-        let interface = try loopback()
+        // Exercise the same scoped-address lookup used for direct bridges.
+        let interface = try XCTUnwrap(Hardware.activeInterface(named: "lo0") { key in
+            key.hasSuffix("/Link") ? ["Active": true] : ["Addresses": ["127.0.0.1"]]
+        })
+        XCTAssertEqual(interface, try loopback())
         XCTAssertTrue(Hardware.candidates(.thunderbolt, interfaces: [interface]).isEmpty)
         XCTAssertTrue(Hardware.candidates(.ethernet, interfaces: [interface]).isEmpty)
         let parameters = SecureLink.parameters(interface: interface, identity: try SecureLink.identity())
