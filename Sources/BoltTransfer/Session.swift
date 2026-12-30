@@ -148,7 +148,8 @@ final class Session {
             try wire.signal(.done)
             try? wire.expect(.receipt)
         } else {
-            try wire.expect(.done)
+            // A v1 receiver may rehash the whole batch before publication.
+            try wire.expect(.done, afterHashing: total)
             try wire.signal(.receipt)
         }
         return Outcome(title: manifest.title, peer: peer, bytes: total,
@@ -182,7 +183,7 @@ final class Session {
         try selection.verifySource(file, item)
         try wire.send(.digest, Data(hash.finalize()))
         update(Status(label: "Verifying on \(peer)…", completed: completed + item.size, total: total, detail: item.path))
-        try wire.expect(.verified)
+        try wire.expect(.verified, afterHashing: item.size)
     }
 
     private func receiveFile(_ item: Entry, destination: Destination, completed: Int64, total: Int64) throws {
@@ -194,12 +195,16 @@ final class Session {
         if offset > 0 {
             update(Status(label: "Resuming…", completed: completed + offset, total: total, detail: item.path))
         }
+        // Only the first frame follows the sender's prefix hash. With a full
+        // checkpoint that's the digest, with no intervening payload.
+        var prefixToHash = offset
         var position = offset
         var began: TimeInterval?
         while position < item.size {
             if began == nil && offset == 0 { began = now }
             try autoreleasepool {
-                let block = try wire.read(.payload)
+                let block = try wire.read(.payload, afterHashing: prefixToHash)
+                prefixToHash = 0
                 if began == nil { began = now }
                 guard !block.isEmpty, block.count <= item.size - position else { throw BoltError("Invalid data length.") }
                 try file.write(contentsOf: block)
@@ -208,7 +213,7 @@ final class Session {
             report("Receiving", completed + position, total, began ?? now, item.path)
         }
         if let began { activeTime += now - began }
-        let expected = try wire.read(.digest)
+        let expected = try wire.read(.digest, afterHashing: prefixToHash)
         try file.synchronize()
         try file.seek(toOffset: 0)
         var hash = SHA256()
