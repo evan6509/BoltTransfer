@@ -94,7 +94,9 @@ enum SecureLink {
 
 enum Frame: UInt8 {
     case hello = 1, paired, offer, accept, offset, payload, digest, verified, done, failure, receipt
+}
 
+extension Frame {
     var readTimeout: Int { self == .hello || self == .receipt ? 20 : 900 }
 
     // v1 has no progress frames during hashing. Budget one pass at 32 MiB/s,
@@ -111,16 +113,14 @@ protocol Wire: AnyObject {
     func start() throws -> String
     func send(_ frame: Frame, _ data: Data) throws
     func read(_ expected: Frame) throws -> Data
-    func read(_ expected: Frame, afterHashing bytes: Int64) throws -> Data
+    func allowHashing(_ bytes: Int64, before frame: Frame)
     func cancel()
     func check() throws
 }
 
 extension Wire {
     // Wires without read deadlines need no special handling for a silent peer.
-    func read(_ expected: Frame, afterHashing bytes: Int64) throws -> Data {
-        try read(expected)
-    }
+    func allowHashing(_ bytes: Int64, before frame: Frame) {}
 
     func put<T: Encodable>(_ frame: Frame, _ value: T) throws {
         try send(frame, JSONEncoder().encode(value))
@@ -131,8 +131,8 @@ extension Wire {
     }
 
     func signal(_ frame: Frame) throws { try send(frame, Data()) }
-    func expect(_ frame: Frame, afterHashing bytes: Int64 = 0) throws {
-        guard try read(frame, afterHashing: bytes).isEmpty else { throw BoltError("Unexpected control message.") }
+    func expect(_ frame: Frame) throws {
+        guard try read(frame).isEmpty else { throw BoltError("Unexpected control message.") }
     }
 }
 
@@ -149,8 +149,8 @@ private final class Completion<Value>: @unchecked Sendable {
         }
     }
 
-    func wait(until deadline: DispatchTime) throws -> Value {
-        guard ready.wait(timeout: deadline) == .success else {
+    func wait(_ seconds: Int) throws -> Value {
+        guard ready.wait(timeout: .now() + .seconds(seconds)) == .success else {
             throw BoltError("The other Mac stopped responding. Check the cable and retry.")
         }
         return try lock.withLock { try result!.get() }
@@ -164,7 +164,10 @@ final class TCPWire: Wire, @unchecked Sendable {
     static let controlLimit = 8 * 1024 * 1024
     private let connection: NWConnection
     private let interface: NWInterface
-    private let readDeadline: (Int) -> DispatchTime
+    private let readDeadline: (Int) -> TimeInterval
+    // Only the session worker accesses these one-shot allowances. The final
+    // .done may be registered before several per-file .verified waits.
+    private var pendingHashes = [Frame: Int64]()
     private let queue = DispatchQueue(label: "BoltTransfer.network", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
@@ -184,7 +187,7 @@ final class TCPWire: Wire, @unchecked Sendable {
     }
 
     init(_ connection: NWConnection, interface: NWInterface,
-         readDeadline: @escaping (Int) -> DispatchTime = { .now() + .seconds($0) }) {
+         readDeadline: @escaping (Int) -> TimeInterval = { ProcessInfo.processInfo.systemUptime + Double($0) }) {
         self.connection = connection
         self.interface = interface
         self.readDeadline = readDeadline
@@ -221,7 +224,7 @@ final class TCPWire: Wire, @unchecked Sendable {
             if !viable { self?.cancel() }
         }
         connection.start(queue: queue)
-        try gate.wait(until: .now() + 20)
+        try gate.wait(20)
         let value = try SecureLink.code(for: connection)
         code = value
         return value
@@ -256,7 +259,7 @@ final class TCPWire: Wire, @unchecked Sendable {
                 if let error { gate.finish(.failure(error)) } else { gate.finish(.success(())) }
             })
         }
-        try gate.wait(until: .now() + 120)
+        try gate.wait(120)
     }
 
     private func exact(_ count: Int, timeout: Int) throws -> Data {
@@ -264,6 +267,8 @@ final class TCPWire: Wire, @unchecked Sendable {
         lazy var deadline = readDeadline(timeout)
         var buffer = Data()
         while buffer.count < count {
+            // Wait in whole seconds, rounding only the remaining interval up.
+            lazy var timeout = max(0, Int(ceil(deadline - ProcessInfo.processInfo.systemUptime)))
             try check()
             let gate = Completion<Data>()
             let remaining = count - buffer.count
@@ -271,23 +276,25 @@ final class TCPWire: Wire, @unchecked Sendable {
                 if let data, !data.isEmpty { gate.finish(.success(data)) }
                 else { gate.finish(.failure(error ?? BoltError("The other Mac disconnected."))) }
             }
-            let part = try gate.wait(until: deadline)
+            let part = try gate.wait(timeout)
             if part.count == count { return part }
             buffer.append(part)
         }
         return buffer
     }
 
-    func read(_ expected: Frame) throws -> Data {
-        try read(expected, afterHashing: 0)
+    func allowHashing(_ bytes: Int64, before frame: Frame) {
+        pendingHashes[frame] = bytes
     }
 
-    func read(_ expected: Frame, afterHashing bytes: Int64) throws -> Data {
+    func read(_ expected: Frame) throws -> Data {
         try check()
         if expected == .hello, let data = greeting {
             greeting = nil
             return data
         }
+        let timeout = expected.readTimeout
+        let bytes = pendingHashes.removeValue(forKey: expected) ?? 0
         let header = [UInt8](try exact(8, timeout: expected.headerTimeout(afterHashing: bytes)))
         let length = header.suffix(4).reduce(0) { ($0 << 8) | Int($1) }
         guard header.prefix(3) == [0x42, 0x54, 1], let type = Frame(rawValue: header[3]),
@@ -295,7 +302,7 @@ final class TCPWire: Wire, @unchecked Sendable {
               length <= (type == .payload ? Self.chunk : type == .failure || type == .hello ? 2048 : Self.controlLimit) else {
             throw BoltError("Invalid or incompatible transfer message.")
         }
-        let data = try exact(length, timeout: expected.readTimeout)
+        let data = try exact(length, timeout: timeout)
         if type == .failure { throw BoltError(String(decoding: data, as: UTF8.self)) }
         return data
     }

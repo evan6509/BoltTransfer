@@ -10,6 +10,7 @@ private final class DelayedHashPeer: Wire {
     var incoming: [Reply]
     var sent = [Frame]()
     var hashSizes = [Int64]()
+    private var pendingHashes = [Frame: Int64]()
     var time: TimeInterval = 0
 
     init(_ replies: [Reply]) {
@@ -21,9 +22,10 @@ private final class DelayedHashPeer: Wire {
     func check() throws {}
     func cancel() {}
     func send(_ frame: Frame, _ data: Data) throws { sent.append(frame) }
-    func read(_ expected: Frame) throws -> Data { try read(expected, afterHashing: 0) }
+    func allowHashing(_ bytes: Int64, before frame: Frame) { pendingHashes[frame] = bytes }
 
-    func read(_ expected: Frame, afterHashing bytes: Int64) throws -> Data {
+    func read(_ expected: Frame) throws -> Data {
+        let bytes = pendingHashes.removeValue(forKey: expected) ?? 0
         let reply = try XCTUnwrap(incoming.first)
         incoming.removeFirst()
         XCTAssertEqual(reply.frame, expected)
@@ -58,8 +60,8 @@ final class SilentHashDeadlineTests: XCTestCase {
         let contents = bytes + suffix
         let item = Entry(path: "file.bin", size: Int64(contents.count), directory: false, modified: 1)
         let manifest = Manifest(entries: [item])
-        let destination = try Destination(manifest, in: root)
-        try bytes.write(to: destination.payload)
+        let checkpoint = try Destination(manifest, in: root).payload
+        try bytes.write(to: checkpoint)
         let offer = try JSONEncoder().encode(Offer(id: manifest.transferID(), manifest: manifest))
         var replies: [DelayedHashPeer.Reply] = [(.offer, offer, 0)]
         if !suffix.isEmpty {
@@ -142,6 +144,7 @@ extension TransferTests {
             do {
                 _ = try server.start()
                 try server.send(.payload, Data([42]))
+                try server.send(.payload, Data([43]))
                 _ = try? server.read(.receipt) // Stay silent until the client cancels.
             } catch { XCTFail(error.localizedDescription) }
         }
@@ -155,16 +158,19 @@ extension TransferTests {
         var limits = [Int]()
         let client: Wire = TCPWire(connection, interface: interface) { seconds in
             limits.append(seconds)
-            if limits.count == 3 { pending.fulfill() }
-            return .now() + .seconds(seconds)
+            if limits.count == 5 { pending.fulfill() }
+            return ProcessInfo.processInfo.systemUptime + Double(seconds)
         }
         defer { client.cancel() }
         _ = try client.start()
-        XCTAssertEqual(try client.read(.payload, afterHashing: 100 << 30), Data([42]))
-        XCTAssertEqual(limits, [3200, 900]) // Only the header gets the extended wait.
+        client.allowHashing(.max, before: .verified)
+        client.allowHashing(100 << 30, before: .payload)
+        XCTAssertEqual(try client.read(.payload), Data([42]))
+        XCTAssertEqual(try client.read(.payload), Data([43]))
+        XCTAssertEqual(limits, [3200, 900, 900, 900]) // Only the first header gets extra time.
         DispatchQueue.global().async {
             do {
-                _ = try client.read(.verified, afterHashing: .max)
+                _ = try client.read(.verified)
                 XCTFail("Unexpected verification")
             } catch { finished.fulfill() }
         }
