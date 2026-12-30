@@ -226,20 +226,25 @@ final class Model: ObservableObject {
             ProcessInfo.processInfo.endActivity(activity)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.active === wire else { return }
-                self.active = nil
-                self.status = nil
-                switch outcome {
-                case .success(let value):
-                    let record = value.record(sent: operation.outgoing, route: route)
-                    self.history.insert(record, at: 0)
-                    self.history = Array(self.history.prefix(100))
-                    self.saveHistory()
-                    self.result = record
-                    if operation.outgoing && !value.benchmark { self.files = [] }
-                case .failure(let failure):
-                    if !self.cancelled { self.issue = failure }
-                }
+                self.finish(outcome, sent: operation.outgoing, route: route)
             }
+        }
+    }
+
+    func finish(_ outcome: Result<Outcome, Error>, sent: Bool, route: String) {
+        active = nil
+        status = nil
+        switch outcome {
+        case .success(let value):
+            let record = value.record(sent: sent, route: route)
+            history.insert(record, at: 0)
+            history = Array(history.prefix(100))
+            saveHistory()
+            result = record
+            if sent && !value.benchmark { files = [] }
+        case .failure(let failure):
+            // A late cancel can interrupt confirmation after the receiver saved the files.
+            if !cancelled || failure is DeliveryUnconfirmed { issue = failure }
         }
     }
 
