@@ -55,12 +55,28 @@ struct Record: Identifiable, Codable {
     var summary: String { "\(sizeText(bytes)) · \(speedText(rate)) · \(durationText(elapsed))" }
 }
 
-private final class Prompt {
-    let semaphore = DispatchSemaphore(value: 0)
-    var answer: Decision = .deny
-    func resolve(_ decision: Decision) {
-        answer = decision
-        semaphore.signal()
+final class Prompt {
+    let request: Request
+    private let answer = Completion<Decision>()
+    var pending: Bool { !answer.isFinished }
+
+    init(_ request: Request) { self.request = request }
+
+    @discardableResult
+    func resolve(_ decision: Decision) -> Bool {
+        answer.finish(.success(decision))
+    }
+
+    func wait(on wire: TCPWire, present: @escaping () -> Void, dismiss: @escaping () -> Void) throws -> Decision {
+        let pairing: Bool
+        if case .pair = request { pairing = true } else { pairing = false }
+        return try wire.withConsent(pairing: pairing, decision: answer) {
+            DispatchQueue.main.async {
+                if self.pending { present() }
+            }
+            defer { DispatchQueue.main.async(execute: dismiss) }
+            return try answer.wait(180, timeoutMessage: "Approval timed out.")
+        }
     }
 }
 
@@ -70,19 +86,19 @@ final class Model: ObservableObject {
     @Published var files = [URL]()
     @Published var selectedID: String?
     @Published var receiving = true
-    @Published var request: Request?
+    @Published private(set) var prompt: Prompt?
     @Published var status: Status?
     @Published var result: Record?
     @Published var issue: String?
     @Published var history: [Record] = []
     @Published var setup = false
     private var active: TCPWire?
-    private var prompt: Prompt?
+    private var destinationPanel: NSOpenPanel?
     private var cancelled = false
     private let historyKey = "transferHistory.v1"
     var busy: Bool { active != nil }
     var selected: Peer? { discovery.peers.first { $0.id == selectedID } }
-    var overlay: Bool { status != nil || request != nil || result != nil || issue != nil }
+    var overlay: Bool { status != nil || prompt != nil || result != nil || issue != nil }
 
     init() {
         if let data = UserDefaults.standard.data(forKey: historyKey),
@@ -95,7 +111,6 @@ final class Model: ObservableObject {
             self.run(.receive, wire: wire)
         }
         discovery.disconnected = { [weak self] in
-            self?.answer(.deny)
             self?.active?.cancel()
         }
     }
@@ -114,13 +129,19 @@ final class Model: ObservableObject {
         if panel.runModal() == .OK { add(panel.urls) }
     }
 
-    func chooseDestination() {
+    func chooseDestination(for prompt: Prompt) {
+        guard self.prompt === prompt, prompt.pending, destinationPanel == nil else { return }
         let panel = NSOpenPanel()
+        destinationPanel = panel
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.canChooseFiles = false
         panel.prompt = "Receive Here"
-        if panel.runModal() == .OK, let url = panel.url { answer(.save(url)) }
+        panel.begin { [weak self, weak panel] response in
+            guard let self, let panel, self.prompt === prompt, self.destinationPanel === panel else { return }
+            self.destinationPanel = nil
+            if response == .OK, let url = panel.url { self.answer(.save(url), for: prompt) }
+        }
     }
 
     func send() {
@@ -131,20 +152,21 @@ final class Model: ObservableObject {
         run(page == .benchmark ? .benchmark : .send(files), wire: wire)
     }
 
-    func answer(_ decision: Decision) {
-        prompt?.resolve(decision)
-        prompt = nil
-        request = nil
+    private func dismiss(_ prompt: Prompt) {
+        guard self.prompt === prompt else { return }
+        self.prompt = nil
+        let panel = destinationPanel
+        destinationPanel = nil
+        panel?.cancel(nil)
     }
 
-    func decline() {
-        cancelled = true
-        answer(.deny)
+    func answer(_ decision: Decision, for prompt: Prompt) {
+        guard self.prompt === prompt, prompt.resolve(decision) else { return }
+        if case .deny = decision { cancelled = true }
     }
 
     func cancel() {
         cancelled = true
-        answer(.deny)
         active?.cancel()
     }
 
@@ -153,22 +175,14 @@ final class Model: ObservableObject {
         cancelled = false
         status = Status(label: "Connecting…")
         let route = discovery.route.rawValue
-        wire.onDisconnect = { [weak self, weak wire] in
-            DispatchQueue.main.async {
-                if self?.active === wire { self?.answer(.deny) }
-            }
-        }
         let session = Session(wire: wire, name: discovery.name, ask: { [weak self] request in
-            let prompt = Prompt()
-            DispatchQueue.main.async {
+            let prompt = Prompt(request)
+            return try prompt.wait(on: wire, present: {
                 guard let self, self.active === wire, !self.cancelled else { prompt.resolve(.deny); return }
                 self.prompt = prompt
-                self.request = request
                 NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
                 NSApp.requestUserAttention(.informationalRequest)
-            }
-            guard prompt.semaphore.wait(timeout: .now() + 180) == .success else { return .deny }
-            return prompt.answer
+            }, dismiss: { self?.dismiss(prompt) })
         }, update: { [weak self] progress in
             DispatchQueue.main.async {
                 guard let self, self.active === wire else { return }
@@ -182,7 +196,6 @@ final class Model: ObservableObject {
             ProcessInfo.processInfo.endActivity(activity)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.active === wire else { return }
-                self.answer(.deny)
                 self.active = nil
                 self.status = nil
                 switch outcome {
