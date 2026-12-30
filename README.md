@@ -48,7 +48,7 @@ Each pull request merged into `main` triggers the release workflow for that exac
 
 The initial version is `v0.1.0`. Each new merge increments the highest stable tag’s patch number. Increase `CFBundleShortVersionString` in `Resources/Info.plist` to start a higher minor or major series. Reruns reuse the version already tagged at the merged commit. Release builds write that version into the packaged Info.plist before signing.
 
-If a run fails before tagging and a later commit containing that merge gets a stable `vX.Y.Z` tag, the release workflow refuses to package the older merge and names the superseding tag. Retry the tagged merge if needed. Avoid rerunning superseded workflows that predate this check. PR CI and local builds can still package older revisions.
+If a run fails before tagging and a later commit containing that merge gets a stable `vX.Y.Z` tag, the release workflow refuses to package or publish the older merge and names the superseding tag. Even when a retry reuses the original ZIP and version, the publish job checks fresh Git history and leaves any draft for the superseded merge untouched. Retry the tagged merge if needed. Avoid rerunning superseded workflows that predate this check. PR CI and local builds can still package older revisions.
 
 ## Implementation and limits
 

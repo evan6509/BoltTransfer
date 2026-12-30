@@ -2,15 +2,35 @@
 # Exercise the actual publish step, including its exit status, without GitHub.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+repo=$PWD
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/release-files"
 ruby -ryaml -e '
   steps = YAML.safe_load(File.read(ARGV[0])).dig("jobs", "publish", "steps")
-  puts steps.find { |s| s.dig("env", "TAG") }.fetch("run")
-' .github/workflows/release.yml > "$work/publish.sh"
-cd "$work"
+  publish = steps.find { |s| s.dig("env", "TAG") }
+  setup = steps.take_while { |s| s != publish }
+  checkout = setup.find { |s| s["uses"].to_s.match?(%r{\Aactions/checkout@[0-9a-f]{40}\z}) }
+  download = setup.find { |s| s["uses"].to_s.start_with?("actions/download-artifact@") }
+  abort "Expected pinned, full publish history without persisted credentials" unless
+    checkout && checkout.fetch("with").values_at("ref", "path", "fetch-depth", "persist-credentials") ==
+      ["refs/heads/main", "release-history", 0, false]
+  abort "Expected isolated release artifacts" unless
+    download && download.dig("with", "path") == "release-files" && publish["working-directory"] == "release-files"
+  puts publish.fetch("run")
+' .github/workflows/release.yml > "$work/release-files/publish.sh"
+cd "$work/release-files"
+unset $(git rev-parse --local-env-vars)
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_DATE=2020-01-01T00:00:00Z GIT_COMMITTER_DATE=2020-01-01T00:00:00Z
+history="$work/release-history"
+git init -q --template= -b main "$history"
+git -C "$history" config user.name Fixture
+git -C "$history" config user.email fixture@example.invalid
+git -C "$history" commit -q --allow-empty -m initial
 export GH_REPO=fixture/BoltTransfer TAG=v1.2.3
-export MERGED_SHA=1111111111111111111111111111111111111111
+MERGED_SHA=$(git -C "$history" rev-parse HEAD)
+export MERGED_SHA
 other=2222222222222222222222222222222222222222
 export ANNOTATION_SHA=3333333333333333333333333333333333333333
 
@@ -112,3 +132,5 @@ check 'failed tag lookup' 'refs.json'
 tag_ref commit "$MERGED_SHA"
 rm releases.json
 check 'failed release lookup' 'releases.json'
+
+source "$repo/Tests/release-publish-retry-cases.sh"
