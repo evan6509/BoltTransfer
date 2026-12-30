@@ -2,11 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 swift build -c release
-mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 app="$stage/BoltTransfer.app"
-icons=.build/BoltTransfer.iconset
+icons="$stage/BoltTransfer.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons"
 cp .build/release/BoltTransfer "$app/Contents/MacOS/BoltTransfer"
 cp Resources/Info.plist "$app/Contents/"
@@ -18,7 +17,22 @@ swift Scripts/Icon.swift "$icons"
 iconutil -c icns "$icons" -o "$app/Contents/Resources/BoltTransfer.icns"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
-ditto -c -k --keepParent "$app" dist/BoltTransfer.zip
-ditto --norsrc "$app" dist/BoltTransfer.app
-codesign --verify dist/BoltTransfer.app
+
+# ditto merges existing directories. Prepare both outputs on the destination
+# volume so the verified copy can replace the old bundle in a single rename.
+[[ ! -L dist ]] || { echo "Refusing to build into a symlinked dist" >&2; exit 1; }
+mkdir -p dist
+(
+    cd ./dist
+    pending=$(mktemp -d .BoltTransfer.XXXXXXXX)
+    trap 'rm -rf -- "$pending"' EXIT
+    ditto -c -k --keepParent "$app" "$pending/BoltTransfer.zip"
+    ditto --norsrc "$app" "$pending/BoltTransfer.app"
+    codesign --verify --strict "$pending/BoltTransfer.app"
+    swift ../Scripts/InstallBuild.swift "$pending" || {
+        # The staging directory may hold the previous app if rollback failed.
+        if [[ $? == 2 ]]; then trap - EXIT; fi
+        exit 1
+    }
+)
 echo "Built $PWD/dist/BoltTransfer.app"
