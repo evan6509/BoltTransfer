@@ -150,14 +150,16 @@ struct Destination {
         self.payload = payload
         let single = manifest.roots.count == 1
         self.single = single
-        try Self.ensureFolder(stage)
-        if !single { try Self.ensureFolder(payload) }
         var offsets: [String: Int64] = [:]
-        for entry in manifest.entries {
-            let target = Self.location(entry, payload: payload, single: single)
-            if entry.directory {
-                try Self.ensureFolder(target)
-            } else {
+        // Inspect existing partials without creating anything. Manifest validation
+        // puts parents before children, so check each folder before looking below it.
+        if try Self.stagingFolderExists(stage), try single || Self.stagingFolderExists(payload) {
+            for entry in manifest.entries {
+                let target = Self.location(entry, payload: payload, single: single)
+                if entry.directory {
+                    _ = try Self.stagingFolderExists(target)
+                    continue
+                }
                 var info = stat()
                 if lstat(target.path, &info) == 0 {
                     guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
@@ -175,6 +177,11 @@ struct Destination {
         guard let available, available >= needed else {
             throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
         }
+        try Self.ensureFolder(stage)
+        if !single { try Self.ensureFolder(payload) }
+        for entry in manifest.entries where entry.directory {
+            try Self.ensureFolder(Self.location(entry, payload: payload, single: single))
+        }
     }
 
     private static func location(_ item: Entry, payload: URL, single: Bool) -> URL {
@@ -182,13 +189,22 @@ struct Destination {
         return relative.isEmpty ? payload : payload.appendingPathComponent(relative)
     }
 
+    private static func stagingFolderExists(_ url: URL) throws -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+              info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
+        return true
+    }
+
     private static func ensureFolder(_ url: URL) throws {
         if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
-              info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
+        guard try stagingFolderExists(url) else { throw POSIXError(.ENOENT) }
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
