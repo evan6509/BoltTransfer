@@ -73,7 +73,7 @@ final class Session {
     private let wire: Wire
     private let name: String
     private let uptime: () -> TimeInterval
-    private let ask: (Request) -> Decision
+    private let ask: (Request) throws -> Decision
     private let update: (Status) -> Void
     private var peer = ""
     private var start: TimeInterval = 0
@@ -83,7 +83,7 @@ final class Session {
     private var now: TimeInterval { uptime() }
 
     init(wire: Wire, name: String, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         ask: @escaping (Request) -> Decision, update: @escaping (Status) -> Void) {
+         ask: @escaping (Request) throws -> Decision, update: @escaping (Status) -> Void) {
         self.wire = wire
         self.name = name
         self.uptime = uptime
@@ -111,7 +111,7 @@ final class Session {
                 benchmark = hello.benchmark
                 try wire.put(.hello, Hello(name: name, transports: [Hello.transport], benchmark: benchmark))
             }
-            guard case .allow = ask(.pair(name: peer, code: code)) else {
+            guard case .allow = try ask(.pair(name: peer, code: code)) else {
                 throw BoltError("Pairing declined.")
             }
             update(Status(label: "Waiting for \(peer) to confirm…"))
@@ -132,7 +132,7 @@ final class Session {
             let offer: Offer = try wire.get(.offer)
             try offer.manifest.validate()
             guard try offer.id == offer.manifest.transferID() else { throw BoltError("File list mismatch.") }
-            guard case .save(let folder) = ask(.receive(name: peer, manifest: offer.manifest)) else {
+            guard case .save(let folder) = try ask(.receive(name: peer, manifest: offer.manifest)) else {
                 throw BoltError("Transfer declined.")
             }
             try wire.check()
@@ -291,7 +291,7 @@ final class Session {
             update(Status(label: "Waiting for approval…"))
             try wire.expect(.accept)
         } else {
-            guard case .allow = ask(.benchmark(name: peer)) else { throw BoltError("Link test declined.") }
+            guard case .allow = try ask(.benchmark(name: peer)) else { throw BoltError("Link test declined.") }
             try wire.signal(.accept)
         }
         let block = Data(repeating: 0x5a, count: TCPWire.chunk)

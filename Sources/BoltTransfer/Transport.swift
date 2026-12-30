@@ -99,6 +99,10 @@ enum SecureLink {
 
 enum Frame: UInt8 {
     case hello = 1, paired, offer, accept, offset, payload, digest, verified, done, failure, receipt
+
+    fileprivate func header(length: Int) -> Data {
+        Data([0x42, 0x54, 1, rawValue]) + withUnsafeBytes(of: UInt32(length).bigEndian) { Data($0) }
+    }
 }
 
 protocol Wire: AnyObject {
@@ -124,22 +128,26 @@ extension Wire {
     }
 }
 
-private final class Completion<Value>: @unchecked Sendable {
+final class Completion<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private let ready = DispatchSemaphore(value: 0)
     private var result: Result<Value, Error>?
+    var isFinished: Bool { lock.withLock { result != nil } }
 
-    func finish(_ value: Result<Value, Error>) {
+    @discardableResult
+    func finish(_ value: Result<Value, Error>) -> Bool {
         lock.withLock {
-            guard result == nil else { return }
+            guard result == nil else { return false }
             result = value
             ready.signal()
+            return true
         }
     }
 
-    func wait(_ seconds: Int) throws -> Value {
-        guard ready.wait(timeout: .now() + .seconds(seconds)) == .success else {
-            throw BoltError("The other Mac stopped responding. Check the cable and retry.")
+    func wait(_ seconds: Int,
+              timeoutMessage: String = "The other Mac stopped responding. Check the cable and retry.") throws -> Value {
+        if ready.wait(timeout: .now() + .seconds(seconds)) == .timedOut {
+            finish(.failure(BoltError(timeoutMessage)))
         }
         return try lock.withLock { try result!.get() }
     }
@@ -155,11 +163,8 @@ final class TCPWire: Wire, @unchecked Sendable {
     private let queue = DispatchQueue(label: "BoltTransfer.network", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
-    private var disconnect: (() -> Void)?
-    var onDisconnect: (() -> Void)? {
-        get { lock.withLock { disconnect } }
-        set { lock.withLock { disconnect = newValue } }
-    }
+    private var interruptConsent: (() -> Void)?
+    private var headers: [Completion<Data>] = [] // At most an early .paired and one pending header.
     private var code: String?
     private var greeting: Data?
 
@@ -196,7 +201,7 @@ final class TCPWire: Wire, @unchecked Sendable {
                 self.cancel()
             case .cancelled:
                 gate.finish(.failure(BoltError("Connection closed.")))
-                self.onDisconnect?()
+                self.cancel()
             default: break
             }
         }
@@ -226,8 +231,53 @@ final class TCPWire: Wire, @unchecked Sendable {
     }
 
     func cancel() {
-        lock.withLock { stopped = true }
+        lock.withLock { stopLocked() }
+    }
+
+    private func stopLocked() {
+        guard !stopped else { return }
+        stopped = true
+        interruptConsent?()
         connection.cancel()
+    }
+
+    // The session worker owns the stream. While it's waiting on the UI, lend
+    // the next header read to the prompt, then hand it back to read(_:).
+    func withConsent<T>(pairing: Bool, decision: Completion<T>, wait: () throws -> T) rethrows -> T {
+        lock.withLock {
+            interruptConsent = {
+                decision.finish(.failure(BoltError("The other Mac disconnected or cancelled.")))
+            }
+            // A link-test prompt can inherit the read following an early .paired.
+            if stopped { interruptConsent?() }
+            else if headers.first?.isFinished == true { stopLocked() }
+            else if headers.isEmpty { watchHeader(pairing: pairing) }
+        }
+        defer { lock.withLock { interruptConsent = nil } }
+        return try wait()
+    }
+
+    // Called under lock. Only an empty .paired is legal before local consent.
+    // Keep watching after it so a subsequent cancellation also wakes the UI.
+    private func watchHeader(pairing: Bool) {
+        let gate = Completion<Data>()
+        headers.append(gate)
+        connection.receive(minimumIncompleteLength: 8, maximumLength: 8) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            self.lock.withLock {
+                if let data, data.count == 8 {
+                    gate.finish(.success(data))
+                } else {
+                    gate.finish(.failure(error ?? BoltError("The other Mac disconnected.")))
+                }
+                guard !self.stopped, self.interruptConsent != nil else { return }
+                if pairing, !complete, error == nil, data == Frame.paired.header(length: 0) {
+                    self.watchHeader(pairing: false)
+                } else {
+                    self.stopLocked()
+                }
+            }
+        }
     }
 
     func send(_ frame: Frame, _ data: Data) throws {
@@ -235,7 +285,7 @@ final class TCPWire: Wire, @unchecked Sendable {
         guard data.count <= (frame == .payload ? Self.chunk : Self.controlLimit) else {
             throw BoltError("Too many items in this transfer. Try a smaller selection.")
         }
-        let header = Data([0x42, 0x54, 1, frame.rawValue]) + withUnsafeBytes(of: UInt32(data.count).bigEndian) { Data($0) }
+        let header = frame.header(length: data.count)
         let gate = Completion<Void>()
         connection.batch {
             if !data.isEmpty { connection.send(content: header, completion: .idempotent) }
@@ -270,7 +320,8 @@ final class TCPWire: Wire, @unchecked Sendable {
             return data
         }
         let timeout = expected == .hello || expected == .receipt ? 20 : 900
-        let header = [UInt8](try exact(8, timeout: timeout))
+        let pending = lock.withLock { headers.isEmpty ? nil : headers.removeFirst() }
+        let header = [UInt8](try pending?.wait(timeout) ?? exact(8, timeout: timeout))
         let length = header.suffix(4).reduce(0) { ($0 << 8) | Int($1) }
         guard header.prefix(3) == [0x42, 0x54, 1], let type = Frame(rawValue: header[3]),
               type == expected || type == .failure,

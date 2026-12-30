@@ -44,15 +44,15 @@ struct SessionPanel: View {
 
     var body: some View {
         VStack(spacing: 17) {
-            if let request = model.request {
-                switch request {
+            if let prompt = model.prompt {
+                switch prompt.request {
                 case .pair(let name, let code):
                     icon("lock.shield.fill")
                     Text("Pair with \(name)?").font(.title2.bold())
                     Text(code).font(.system(size: 36, weight: .bold, design: .monospaced)).tracking(2)
                     Text("Compare this code on both Macs. Continue only if both codes match and you recognize the other Mac.")
                         .foregroundStyle(.secondary)
-                    actions("Codes Match") { model.answer(.allow) }
+                    actions("Codes Match", for: prompt) { model.answer(.allow, for: prompt) }
                 case .receive(let name, let manifest):
                     icon("tray.and.arrow.down.fill")
                     Text("Files from \(name)").font(.title2.bold())
@@ -70,12 +70,12 @@ struct SessionPanel: View {
                         }.padding(10)
                     }.frame(maxHeight: 158).outlined()
                     Text("Choose the same folder to resume. Existing files will be kept.").foregroundStyle(.secondary)
-                    actions("Choose Destination…") { model.chooseDestination() }
+                    actions("Choose Destination…", for: prompt) { model.chooseDestination(for: prompt) }
                 case .benchmark(let name):
                     icon("speedometer")
                     Text("Link test from \(name)").font(.title2.bold())
                     Text("Receive 1 GiB of test data without saving it to disk.")
-                    actions("Allow Test") { model.answer(.allow) }
+                    actions("Allow Test", for: prompt) { model.answer(.allow, for: prompt) }
                 }
             } else if let result = model.result {
                 icon("checkmark.circle.fill", color: .green)
@@ -135,9 +135,9 @@ struct SessionPanel: View {
         Image(systemName: name).font(.system(size: 38)).foregroundStyle(color.gradient)
     }
 
-    func actions(_ title: String, perform: @escaping () -> Void) -> some View {
+    func actions(_ title: String, for prompt: Prompt, perform: @escaping () -> Void) -> some View {
         HStack(spacing: 12) {
-            Button("Decline", role: .cancel) { model.decline() }
+            Button("Decline", role: .cancel) { model.answer(.deny, for: prompt) }
             Button(title, action: perform).buttonStyle(.borderedProminent)
         }
     }
