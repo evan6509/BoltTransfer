@@ -334,7 +334,8 @@ final class Destination {
         let suffix = changedLayout ? "-unicode" : ""
         let stageName = ".bolttransfer-\(try manifest.transferID())\(suffix).partial"
         self.stage = self.folder.appendingPathComponent(stageName, isDirectory: true)
-        self.payload = stage.appendingPathComponent(Self.payloadName, isDirectory: !single || manifest.entries[0].directory)
+        let payloadIsDirectory = !single || manifest.entries[0].directory
+        self.payload = stage.appendingPathComponent(Self.payloadName, isDirectory: payloadIsDirectory)
         try check()
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
             .volumeAvailableCapacity.map(Int64.init)
@@ -343,18 +344,17 @@ final class Destination {
                 throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
             }
         }
-        // Reject an undersized fresh destination before creating its lock directory.
-        let existing = try Self.folderIdentity(stageName, in: folderFD) != nil
         var needed = manifest.total
-        if !existing { try requireSpace(needed) }
+        // Reject an undersized fresh destination before creating its lock directory.
+        if try Self.folderIdentity(stageName, in: folderFD) == nil { try requireSpace(needed) }
         try check()
         let stageLock = try Self.lockStage(stageName, in: folderFD)
         let stageFD = stageLock.handle.fileDescriptor
         self.stageLock = stageLock
         var checkpoints = [String: StagedVersion]()
-        // Inspect existing partials without creating anything. Manifest validation
-        // puts parents before children, so check each folder before looking below it.
-        if existing, try single || Self.folderIdentity(Self.payloadName, in: stageFD) != nil {
+        // Another receiver may have saved a checkpoint since the space check.
+        // Inspect the locked payload, skipping the tree only if its root folder is absent.
+        if try !payloadIsDirectory || Self.folderIdentity(Self.payloadName, in: stageFD) != nil {
             for entry in manifest.entries {
                 try check()
                 let target = Self.location(entry, single: single)
