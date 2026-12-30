@@ -150,10 +150,10 @@ final class Destination {
         self.stage = stage
         let payload = stage.appendingPathComponent("contents")
         self.payload = payload
+        stageLock = try Self.lockStage(stage)
         let single = manifest.roots.count == 1
         self.single = single
         try Self.ensureFolder(stage)
-        stageLock = try Self.lockStage(stage)
         if !single { try Self.ensureFolder(payload) }
         var offsets: [String: Int64] = [:]
         for entry in manifest.entries {
@@ -184,7 +184,11 @@ final class Destination {
     // Closing the descriptor (including on failed init or process exit) releases it.
     private static func lockStage(_ url: URL) throws -> FileHandle {
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK
-        let fd = Darwin.open(url.path, flags)
+        var fd = Darwin.open(url.path, flags)
+        if fd < 0 && errno == ENOENT {
+            try ensureFolder(url)
+            fd = Darwin.open(url.path, flags)
+        }
         guard fd >= 0 else {
             if errno == EWOULDBLOCK {
                 throw BoltError("Another session is already receiving these files here. Wait for it to finish and retry.")
@@ -198,9 +202,9 @@ final class Destination {
 
     // A previous receiver must not act on a new stage at the same path.
     private static func checkStage(_ url: URL, lock: FileHandle) throws {
-        let current = try folderInfo(url)
-        var locked = stat()
-        guard fstat(lock.fileDescriptor, &locked) == 0,
+        var locked = stat(), current = stat()
+        guard fstat(lock.fileDescriptor, &locked) == 0, locked.st_uid == geteuid(),
+              locked.st_mode & 0o022 == 0, lstat(url.path, &current) == 0,
               locked.st_dev == current.st_dev, locked.st_ino == current.st_ino else {
             throw BoltError("The staging folder was replaced.")
         }
@@ -220,14 +224,9 @@ final class Destination {
         if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        _ = try folderInfo(url)
-    }
-
-    private static func folderInfo(_ url: URL) throws -> stat {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
               info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
-        return info
     }
 
     func partial(_ item: Entry) throws -> FileHandle {

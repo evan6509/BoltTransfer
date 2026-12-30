@@ -47,6 +47,14 @@ final class StageOwnershipTests: XCTestCase {
         }
     }
 
+    private func receive(_ sender: Sender) throws -> URL {
+        let session = Session(wire: sender, name: "Receiver", ask: { request in
+            if case .receive = request { return .save(self.root) }
+            return .allow
+        }, update: { _ in })
+        return try XCTUnwrap(session.run(.receive).destination)
+    }
+
     func testExclusiveFromEmptyPartialThroughVerificationAndPublication() throws {
         let sender = Sender(manifest)
         var checked = [Frame]()
@@ -56,11 +64,7 @@ final class StageOwnershipTests: XCTestCase {
                 checked.append(frame)
             }
         }
-        let session = Session(wire: sender, name: "Receiver", ask: { request in
-            if case .receive = request { return .save(self.root) }
-            return .allow
-        }, update: { _ in })
-        let saved = try XCTUnwrap(session.run(.receive).destination)
+        let saved = try receive(sender)
         XCTAssertEqual(checked, [.accept, .offset, .verified])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [item.path])
         let next = try Destination(manifest, in: root)
@@ -79,18 +83,22 @@ final class StageOwnershipTests: XCTestCase {
             XCTAssertEqual(try abandoned.offset(), 0)
             withExtendedLifetime(interrupted) { assertBusy(manifest) }
         }
-        let retry = try Destination(manifest, in: root)
-        let writer = try retry.partial(item)
-        let bytes = Data([1])
-        try writer.write(contentsOf: bytes)
-        let saved = try retry.publish()
+        let sender = Sender(manifest)
+        let saved = try receive(sender)
         XCTAssertThrowsError(try abandoned.write(contentsOf: Data([2])))
-        XCTAssertThrowsError(try writer.write(contentsOf: Data([2])))
-        XCTAssertEqual(try Data(contentsOf: saved), bytes)
+        XCTAssertEqual(try Data(contentsOf: saved), sender.bytes)
+    }
+
+    func testDisplacedOwnerCannotWriteOrPublishTheReplacementStage() throws {
+        let previous = try Destination(manifest, in: root)
+        let writer = try previous.partial(item)
+        try writer.write(contentsOf: Data([1]))
+        try FileManager.default.moveItem(at: previous.stage, to: root.appendingPathComponent("moved"))
         let next = try Destination(manifest, in: root)
         let nextWriter = try next.partial(item)
-        XCTAssertThrowsError(try retry.partial(item))
-        XCTAssertThrowsError(try retry.publish())
+        XCTAssertThrowsError(try previous.publish())
+        XCTAssertThrowsError(try writer.write(contentsOf: Data([2])))
+        XCTAssertThrowsError(try previous.partial(item))
         try nextWriter.close()
         XCTAssertEqual(try Data(contentsOf: next.payload), Data())
     }
