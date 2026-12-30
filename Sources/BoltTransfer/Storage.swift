@@ -302,10 +302,15 @@ final class Destination {
         let folderFD = Darwin.open(resolved, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
         guard folderFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         self.folderHandle = FileHandle(fileDescriptor: folderFD, closeOnDealloc: true)
-        let stageName = ".bolttransfer-" + (try manifest.transferID()) + ".partial"
-        self.stage = self.folder.appendingPathComponent(stageName, isDirectory: true)
         let single = manifest.roots.count == 1
         self.single = single
+        // The first validated entry is a root. Older receivers treated any further path
+        // without a standalone slash Character as another root and staged the whole batch.
+        // Keep that incompatible tree untouched, even if a previous retry added files.
+        let changedLayout = single && manifest.entries.dropFirst().contains { !$0.path.contains("/" as Character) }
+        let suffix = changedLayout ? "-unicode" : ""
+        let stageName = ".bolttransfer-\(try manifest.transferID())\(suffix).partial"
+        self.stage = self.folder.appendingPathComponent(stageName, isDirectory: true)
         self.payload = stage.appendingPathComponent(Self.payloadName, isDirectory: !single || manifest.entries[0].directory)
         try check()
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])

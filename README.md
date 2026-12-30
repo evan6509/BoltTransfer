@@ -18,7 +18,9 @@ Cancel on either Mac or reconnect after a disconnect. Resend the same unchanged 
 
 Version 1 sends no progress messages while hashing. When waiting for a resumed transfer to start, a file to verify or the receiver to recheck files before publication, BoltTransfer allows 15 minutes to 24 hours based on the bytes to hash at 32 MiB/s. You can still cancel on either Mac. Update both Macs for long transfers because older builds still time out after 15 minutes of silence.
 
-Incomplete transfers occupy space inside hidden `.bolttransfer-<id>.partial` directories in the selected destination. If you no longer want to resume, use Command-Shift-Period in Finder to see hidden items and remove only the corresponding partial directory while the app is idle. Clearing history does not delete files or partials. The last 100 completed transfers and tests are stored locally in app preferences, including device names and received paths.
+Incomplete transfers normally use a hidden `.bolttransfer-<id>.partial` directory in the selected destination. Older receivers could mistake a child whose name starts with a combining mark for a second top-level item. When this changes the layout of a single folder, the updated receiver starts fresh in `.bolttransfer-<id>-unicode.partial` and resumes there on later retries. The original partial stays untouched and continues to use disk space, even after the new transfer succeeds.
+
+Use Command-Shift-Period in Finder to see hidden items. While the app is idle, remove only partial directories you have checked and no longer need. Clearing history does not delete files or partials. The last 100 completed transfers and tests are stored locally in app preferences, including device names and received paths.
 
 ## Build and check
 
