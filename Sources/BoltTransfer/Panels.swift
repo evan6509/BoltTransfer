@@ -85,6 +85,11 @@ struct SessionPanel: View {
                 Text(result.direction + " · " + result.route)
                 Text(result.summary).monospacedDigit().foregroundStyle(.secondary)
                 if result.resumed > 0 { Text("\(sizeText(result.resumed)) resumed").foregroundStyle(.secondary) }
+                if let warning = result.receiptWarning {
+                    Text(warning == .missing
+                         ? "Files saved. The sender may not have received confirmation."
+                         : "The other Mac confirmed it saved the files. Your reply may not have reached it.")
+                }
                 HStack {
                     if let destination = result.destination {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([destination]) }
@@ -93,9 +98,12 @@ struct SessionPanel: View {
                 }
             } else if let issue = model.issue {
                 icon("exclamationmark.triangle.fill", color: .orange)
-                Text("Transfer Stopped").font(.title2.bold())
-                Text(issue).lineLimit(5).textSelection(.enabled)
-                Text("To resume, send the same selection again and choose the same destination.").foregroundStyle(.secondary)
+                let unconfirmed = issue is DeliveryUnconfirmed
+                Text(unconfirmed ? "Delivery Unconfirmed" : "Transfer Stopped").font(.title2.bold())
+                Text(issue.localizedDescription).lineLimit(5).textSelection(.enabled)
+                if !unconfirmed {
+                    Text("To resume, send the same selection again and choose the same destination.").foregroundStyle(.secondary)
+                }
                 Button("Close") { model.issue = nil }.keyboardShortcut(.defaultAction)
             } else if let status = model.status {
                 icon("bolt.horizontal.circle.fill")

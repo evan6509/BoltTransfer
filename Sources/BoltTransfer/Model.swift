@@ -50,6 +50,7 @@ struct Record: Identifiable, Codable {
     let elapsed: Double
     let destination: URL?
     let resumed: Int64
+    var receiptWarning: ReceiptWarning?
     var symbol: String { benchmark ? Page.benchmark.symbol : sent ? Page.send.symbol : Page.receive.symbol }
     var direction: String { sent ? "To " + peer : "From " + peer }
     var summary: String { "\(sizeText(bytes)) · \(speedText(rate)) · \(durationText(elapsed))" }
@@ -72,6 +73,14 @@ enum RecipientSelection: Equatable {
     }
 }
 
+extension Outcome {
+    func record(sent: Bool, route: String) -> Record {
+        Record(title: title, peer: peer, sent: sent, benchmark: benchmark, route: route,
+               bytes: bytes, rate: rate, elapsed: elapsed, destination: destination,
+               resumed: resumed, receiptWarning: receiptWarning)
+    }
+}
+
 private final class Prompt {
     let semaphore = DispatchSemaphore(value: 0)
     var answer: Decision = .deny
@@ -90,7 +99,7 @@ final class Model: ObservableObject {
     @Published var request: Request?
     @Published var status: Status?
     @Published var result: Record?
-    @Published var issue: String?
+    @Published var issue: Error?
     @Published var history: [Record] = []
     @Published var setup = false
     private var active: TCPWire?
@@ -146,7 +155,7 @@ final class Model: ObservableObject {
 
     func send() {
         guard !busy, let peer = selected, let wire = discovery.connect(to: peer) else {
-            issue = "The selected Mac is no longer available."
+            issue = BoltError("The selected Mac is no longer available.")
             return
         }
         run(page == .benchmark ? .benchmark : .send(files), wire: wire)
@@ -208,17 +217,14 @@ final class Model: ObservableObject {
                 self.status = nil
                 switch outcome {
                 case .success(let value):
-                    let record = Record(title: value.title, peer: value.peer, sent: operation.outgoing,
-                                        benchmark: value.benchmark, route: route, bytes: value.bytes,
-                                        rate: value.rate, elapsed: value.elapsed,
-                                        destination: value.destination, resumed: value.resumed)
+                    let record = value.record(sent: operation.outgoing, route: route)
                     self.history.insert(record, at: 0)
                     self.history = Array(self.history.prefix(100))
                     self.saveHistory()
                     self.result = record
                     if operation.outgoing && !value.benchmark { self.files = [] }
                 case .failure(let failure):
-                    if !self.cancelled { self.issue = failure.localizedDescription }
+                    if !self.cancelled { self.issue = failure }
                 }
             }
         }
