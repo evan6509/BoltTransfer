@@ -1,23 +1,12 @@
 import XCTest
 @testable import BoltTransfer
 
-final class PublicationCollisionTests: XCTestCase {
-    private var root: URL!
-
-    override func setUpWithError() throws {
-        root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-    }
-
-    override func tearDownWithError() throws {
-        if let root { try FileManager.default.removeItem(at: root) }
-    }
-
+extension TransferTests {
     private func publishFile(_ name: String, byte: UInt8) throws -> URL {
-        let item = Entry(path: name, size: 1, directory: false, modified: 1)
-        let destination = try Destination(Manifest(entries: [item]), in: root)
-        try Data([byte]).write(to: destination.payload)
-        return try destination.publish()
+        let source = base.appendingPathComponent(name)
+        try Data([byte]).write(to: source)
+        let (_, received) = try exchange(.send([source]))
+        return try XCTUnwrap(received?.destination)
     }
 
     private func checkCollision(_ name: String, expected: String, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -31,7 +20,7 @@ final class PublicationCollisionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: published), Data([2]), file: file, line: line)
     }
 
-    func testMaximumFileNameThroughTwoDigitSuffix() throws {
+    func testPublicationCollisionMaximumFileNameThroughTwoDigitSuffix() throws {
         let name = String(repeating: "x", count: 251) + ".txt"
         var published = [URL]()
         for number in 1...10 {
@@ -46,34 +35,34 @@ final class PublicationCollisionTests: XCTestCase {
         }
     }
 
-    func testMaximumDirectoryNameTreatsDotsAsPartOfName() throws {
+    func testPublicationCollisionMaximumDirectoryNameTreatsDotsAsPartOfName() throws {
         let prefix = String(repeating: "d", count: 251)
         let name = prefix + ".zip"
-        let original = root.appendingPathComponent(name)
+        let original = inbox.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: original, withIntermediateDirectories: false)
         try Data([1]).write(to: original.appendingPathComponent("child"))
-        let directory = Entry(path: name, size: 0, directory: true, modified: 1)
-        let child = Entry(path: name + "/child", size: 1, directory: false, modified: 1)
-        let destination = try Destination(Manifest(entries: [directory, child]), in: root)
-        try Data([2]).write(to: destination.payload.appendingPathComponent("child"))
+        let source = base.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        try Data([2]).write(to: source.appendingPathComponent("child"))
 
-        let published = try destination.publish()
+        let (_, received) = try exchange(.send([source]))
+        let published = try XCTUnwrap(received?.destination)
         XCTAssertEqual(published.lastPathComponent, prefix + ".z 2")
         XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent("child")), Data([1]))
         XCTAssertEqual(try Data(contentsOf: published.appendingPathComponent("child")), Data([2]))
     }
 
-    func testTruncationPreservesWholeCharactersAndMultibyteExtension() throws {
+    func testPublicationCollisionTruncationPreservesWholeCharactersAndMultibyteExtension() throws {
         let prefix = String(repeating: "猫", count: 80) + "ab"
         try checkCollision(prefix + "🇺🇸x.絵", expected: prefix + " 2.絵")
     }
 
-    func testOversizedExtensionLeavesRoomForStemAndSuffix() throws {
+    func testPublicationCollisionOversizedExtensionLeavesRoomForStemAndSuffix() throws {
         let name = "a." + String(repeating: "界", count: 84) + "x"
         try checkCollision(name, expected: "a 2." + String(repeating: "界", count: 83))
     }
 
-    func testSingleCharacterLargerThanRemainingBudget() throws {
+    func testPublicationCollisionSingleCharacterLargerThanRemainingBudget() throws {
         // Consecutive leading Hangul jamo form one extended grapheme cluster.
         let name = String(repeating: "\u{1100}", count: 85)
         XCTAssertEqual(name.count, 1)

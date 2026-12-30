@@ -211,21 +211,6 @@ struct Destination {
         return handle
     }
 
-    private static func collisionName(_ name: String, isDirectory: Bool, index: Int) -> String {
-        let suffix = " \(index)"
-        let budget = Manifest.maxNameBytes - suffix.utf8.count
-        var ext = isDirectory ? "" : (name as NSString).pathExtension
-        var stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
-
-        // Keep the extension unless it crowds out the last whole character of the stem.
-        let stemLimit = budget - (ext.isEmpty ? 0 : 1 + ext.utf8.count)
-        while stem.utf8.count > stemLimit && stem.count > 1 { stem.removeLast() }
-        if stem.utf8.count > budget { stem = isDirectory ? "Folder" : "File" }
-        let extensionLimit = max(0, budget - stem.utf8.count - 1)
-        while ext.utf8.count > extensionLimit { ext.removeLast() }
-        return stem + suffix + (ext.isEmpty ? "" : "." + ext)
-    }
-
     func publish() throws -> URL {
         let name = single ? manifest.entries[0].path : "BoltTransfer Files"
         let isDirectory = !single || manifest.entries[0].directory
@@ -238,8 +223,12 @@ struct Destination {
                 throw BoltError("Unexpected files were found in the staging folder.")
             }
         }
+        let ext = isDirectory ? "" : (name as NSString).pathExtension
+        let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
         for index in 1...10000 {
-            let filename = index == 1 ? name : Self.collisionName(name, isDirectory: isDirectory, index: index)
+            let suffix = index == 1 ? "" : " \(index)"
+            let filename = index == 1 ? name : Self.collisionName(stem: stem, ext: ext,
+                                                                  isDirectory: isDirectory, suffix: suffix)
             let url = folder.appendingPathComponent(filename)
             if renamex_np(payload.path, url.path, UInt32(RENAME_EXCL)) == 0 {
                 _ = rmdir(stage.path)
@@ -248,5 +237,19 @@ struct Destination {
             guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
         throw BoltError("Choose a folder with fewer matching filenames.")
+    }
+
+    private static func collisionName(stem: String, ext: String, isDirectory: Bool, suffix: String) -> String {
+        let budget = Manifest.maxNameBytes - suffix.utf8.count
+        var stem = stem
+        var ext = ext
+
+        // Keep the extension unless it crowds out the last whole character of the stem.
+        let stemLimit = budget - (ext.isEmpty ? 0 : 1 + ext.utf8.count)
+        while stem.utf8.count > stemLimit && stem.count > 1 { stem.removeLast() }
+        if stem.utf8.count > budget { stem = isDirectory ? "Folder" : "File" }
+        let extensionLimit = max(0, budget - stem.utf8.count - 1)
+        while ext.utf8.count > extensionLimit { ext.removeLast() }
+        return stem + suffix + (ext.isEmpty ? "" : "." + ext)
     }
 }
