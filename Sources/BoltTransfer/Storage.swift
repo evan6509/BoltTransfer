@@ -15,7 +15,7 @@ struct Manifest: Codable, Equatable {
     static let maxComponents = 64
     static let maxPathBytes = 900
     static let maxNameBytes = 255
-    var roots: [Entry] { entries.filter { !$0.path.contains("/") } }
+    var roots: [Entry] { entries.filter { !$0.path.unicodeScalars.contains("/") } }
     var files: [Entry] { entries.filter { !$0.directory } }
     var total: Int64 { entries.reduce(0) { $0 + $1.size } }
     var title: String { roots.count == 1 ? entries[0].path : "\(roots.count) items" }
@@ -37,7 +37,11 @@ struct Manifest: Codable, Equatable {
         var bytes: Int64 = 0
         for item in entries {
             try check()
-            let parts = item.path.components(separatedBy: "/")
+            // A leading combining mark can share a Swift Character with the preceding
+            // slash. Split at the POSIX separator and keep empty components for rejection.
+            let parts = item.path.unicodeScalars.split(
+                separator: "/", maxSplits: Self.maxComponents, omittingEmptySubsequences: false
+            ).map(String.init)
             guard item.path.utf8.count <= Self.maxPathBytes, parts.count <= Self.maxComponents,
                   parts.allSatisfy(Self.safeName), item.size >= 0, item.size <= Int64.max - bytes,
                   !item.directory || item.size == 0, item.modified.isFinite else {
@@ -56,7 +60,7 @@ struct Manifest: Codable, Equatable {
 
     static func safeName(_ name: String) -> Bool {
         !name.isEmpty && name != "." && name != ".." && name.utf8.count <= maxNameBytes &&
-        !name.contains(":") && !name.contains("/") && !name.contains("\\") &&
+        !name.unicodeScalars.contains { $0 == ":" || $0 == "/" || $0 == "\\" } &&
         name.rangeOfCharacter(from: .controlCharacters) == nil &&
         name.rangeOfCharacter(from: CharacterSet(charactersIn: "\u{202A}"..."\u{202E}")) == nil
     }
@@ -368,8 +372,9 @@ final class Destination {
     }
 
     private static func location(_ item: Entry, single: Bool) -> String {
-        let relative = item.path.split(separator: "/").dropFirst(single ? 1 : 0).joined(separator: "/")
-        return relative.isEmpty ? payloadName : payloadName + "/" + relative
+        guard single else { return payloadName + "/" + item.path }
+        // Replace only the root name, preserving the first slash and everything after it.
+        return payloadName + String(item.path.unicodeScalars.drop(while: { $0 != "/" }))
     }
 
     private static func folderIdentity(_ path: String, in directory: Int32) throws -> FileIdentity? {
