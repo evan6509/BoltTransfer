@@ -14,6 +14,7 @@ struct Manifest: Codable, Equatable {
     static let maxEntries = 50_000
     static let maxComponents = 64
     static let maxPathBytes = 900
+    static let maxNameBytes = 255
     var roots: [Entry] { entries.filter { !$0.path.contains("/") } }
     var files: [Entry] { entries.filter { !$0.directory } }
     var total: Int64 { entries.reduce(0) { $0 + $1.size } }
@@ -53,7 +54,7 @@ struct Manifest: Codable, Equatable {
     }
 
     static func safeName(_ name: String) -> Bool {
-        !name.isEmpty && name != "." && name != ".." && name.utf8.count <= 255 &&
+        !name.isEmpty && name != "." && name != ".." && name.utf8.count <= maxNameBytes &&
         !name.contains(":") && !name.contains("/") && !name.contains("\\") &&
         name.rangeOfCharacter(from: .controlCharacters) == nil &&
         name.rangeOfCharacter(from: CharacterSet(charactersIn: "\u{202A}"..."\u{202E}")) == nil
@@ -393,14 +394,26 @@ final class Destination {
         for item in files { try reopenVerified(item).close() }
     }
 
+    private static func collisionName(_ name: String, isDirectory: Bool, index: Int) -> String {
+        let suffix = " \(index)"
+        let budget = Manifest.maxNameBytes - suffix.utf8.count
+        var ext = isDirectory ? "" : (name as NSString).pathExtension
+        var stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
+
+        // Keep the extension unless it crowds out the last whole character of the stem.
+        let stemLimit = budget - (ext.isEmpty ? 0 : 1 + ext.utf8.count)
+        while stem.utf8.count > stemLimit && stem.count > 1 { stem.removeLast() }
+        if stem.utf8.count > budget { stem = isDirectory ? "Folder" : "File" }
+        let extensionLimit = max(0, budget - stem.utf8.count - 1)
+        while ext.utf8.count > extensionLimit { ext.removeLast() }
+        return stem + suffix + (ext.isEmpty ? "" : "." + ext)
+    }
+
     func publish(rehash: (FileHandle, Entry) throws -> Data) throws -> URL {
         let name = single ? manifest.entries[0].path : "BoltTransfer Files"
         let isDirectory = !single || manifest.entries[0].directory
-        let ext = isDirectory ? "" : (name as NSString).pathExtension
-        let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
         for index in 1...10000 {
-            let suffix = index == 1 ? "" : " \(index)"
-            let filename = stem + suffix + (ext.isEmpty ? "" : "." + ext)
+            let filename = index == 1 ? name : Self.collisionName(name, isDirectory: isDirectory, index: index)
             let url = folder.appendingPathComponent(filename)
             // Skip known collisions cheaply. RENAME_EXCL still decides races.
             var info = stat()
