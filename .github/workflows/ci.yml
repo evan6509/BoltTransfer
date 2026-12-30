@@ -19,5 +19,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Test release publishing offline
+        run: Tests/test-release-publish.sh
       - name: Test, package and verify the Apple Silicon app
         run: Scripts/check-release.sh
