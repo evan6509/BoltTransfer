@@ -51,7 +51,10 @@ final class StorageTests: XCTestCase {
     func testStaleStageContents() throws {
         let destination = try Destination(Manifest(entries: [entry("folder", folder: true)]), in: root)
         try Data().write(to: destination.payload.appendingPathComponent("extra"))
-        XCTAssertThrowsError(try destination.publish())
+        XCTAssertThrowsError(try destination.publish { _, _ in
+            XCTFail("Expected no files")
+            return Data()
+        })
     }
 
     func testChangedSource() throws {
