@@ -9,26 +9,30 @@ final class ConsentLifecycleTests: XCTestCase {
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
         defer { listener.cancel() }
-        let port = Completion<NWEndpoint.Port>()
-        let server = Completion<TCPWire>()
-        listener.stateUpdateHandler = { [weak listener] state in
-            if case .ready = state, let value = listener?.port { port.finish(.success(value)) }
-            if case .failed(let error) = state { port.finish(.failure(error)) }
+        let listening = expectation(description: "Loopback listener ready")
+        let connected = expectation(description: "TLS ready")
+        var server: Result<TCPWire, Error>?
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { listening.fulfill() }
+            if case .failed(let error) = state { XCTFail(error.localizedDescription) }
         }
         listener.newConnectionHandler = { connection in
-            server.finish(Result {
+            server = Result {
                 let wire = TCPWire(connection, interface: interface)
                 _ = try wire.start()
                 return wire
-            })
+            }
+            connected.fulfill()
         }
         listener.start(queue: DispatchQueue(label: "ConsentTests.listener"))
-        let connection = NWConnection(host: "127.0.0.1", port: try port.wait(3),
+        wait(for: [listening], timeout: 3)
+        let connection = NWConnection(host: "127.0.0.1", port: try XCTUnwrap(listener.port),
                                       using: SecureLink.parameters(interface: interface))
         let client = TCPWire(connection, interface: interface)
         defer { client.cancel() }
         _ = try client.start()
-        let receiver = try server.wait(3)
+        wait(for: [connected], timeout: 3)
+        let receiver = try XCTUnwrap(server).get()
         defer { receiver.cancel() }
         try body(client, receiver)
     }

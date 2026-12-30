@@ -57,25 +57,42 @@ struct Record: Identifiable, Codable {
 
 final class Prompt {
     let request: Request
-    private let answer = Completion<Decision>()
-    var pending: Bool { !answer.isFinished }
+    private let lock = NSLock()
+    private let ready = DispatchSemaphore(value: 0)
+    private var answer: Result<Decision, Error>?
+    var pending: Bool { lock.withLock { answer == nil } }
 
     init(_ request: Request) { self.request = request }
 
     @discardableResult
     func resolve(_ decision: Decision) -> Bool {
-        answer.finish(.success(decision))
+        finish(.success(decision))
+    }
+
+    @discardableResult
+    private func finish(_ result: Result<Decision, Error>) -> Bool {
+        lock.withLock {
+            guard answer == nil else { return false }
+            answer = result
+            ready.signal()
+            return true
+        }
     }
 
     func wait(on wire: TCPWire, present: @escaping () -> Void, dismiss: @escaping () -> Void) throws -> Decision {
         let pairing: Bool
         if case .pair = request { pairing = true } else { pairing = false }
-        return try wire.withConsent(pairing: pairing, decision: answer) {
+        return try wire.withConsent(pairing: pairing, interrupt: {
+            self.finish(.failure(BoltError("The other Mac disconnected or cancelled.")))
+        }) {
             DispatchQueue.main.async {
                 if self.pending { present() }
             }
             defer { DispatchQueue.main.async(execute: dismiss) }
-            return try answer.wait(180, timeoutMessage: "Approval timed out.")
+            if ready.wait(timeout: .now() + 180) == .timedOut {
+                finish(.failure(BoltError("Approval timed out.")))
+            }
+            return try lock.withLock { try answer!.get() }
         }
     }
 }
