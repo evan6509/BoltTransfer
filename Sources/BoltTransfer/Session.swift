@@ -121,6 +121,8 @@ final class Session {
             try wire.signal(.accept)
             return try transfer(offer.manifest, selection: nil, destination: destination)
         } catch {
+            // A transport timeout already closed the wire. Don't start another send.
+            guard (try? wire.check()) != nil else { throw error }
             let message = (error as? BoltError)?.message ?? "The other Mac couldn’t complete the transfer."
             try? wire.send(.failure, Data(message.utf8.prefix(1024)))
             throw error
