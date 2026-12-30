@@ -132,13 +132,65 @@ private func openFile(_ url: URL, writing: Bool) throws -> FileHandle {
     return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 }
 
-struct Destination {
+private struct FileIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+    }
+
+    func matchesRegularFile(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && Self(info) == self
+    }
+}
+
+private struct StagedVersion: Equatable {
+    let identity: FileIdentity
+    let modified: Int
+    let modifiedNanos: Int
+    let changed: Int
+    let changedNanos: Int
+    let generation: UInt32?
+
+    init(_ file: FileHandle, item: Entry) throws {
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1, info.st_size == item.size else {
+            throw BoltError("An unsafe or incomplete staged file was found.")
+        }
+        identity = FileIdentity(info)
+        modified = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changed = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+        generation = Self.writeGeneration(file.fileDescriptor)
+    }
+
+    // Unlike st_gen, this counts data changes. A missing or zero value (e.g.
+    // a mapped file) cannot establish that the verified bytes are unchanged.
+    private static func writeGeneration(_ fd: Int32) -> UInt32? {
+        var attrs = attrlist()
+        attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrs.commonattr = ATTR_CMN_RETURNED_ATTRS | UInt32(ATTR_CMN_GEN_COUNT)
+        var result = (length: UInt32(0), returned: attribute_set_t(), generation: UInt32(0))
+        guard fgetattrlist(fd, &attrs, &result, MemoryLayout.size(ofValue: result), UInt32(FSOPT_ATTR_CMN_EXTENDED)) == 0,
+              result.returned.commonattr & UInt32(ATTR_CMN_GEN_COUNT) != 0, result.generation != 0 else { return nil }
+        return result.generation
+    }
+}
+
+final class Destination {
     let manifest: Manifest
     let folder: URL
     let stage: URL
     let payload: URL
     let single: Bool
     let offsets: [String: Int64]
+    private let directories: [(url: URL, identity: FileIdentity)]
+    private var verified = [String: (version: StagedVersion, digest: Data)]()
 
     init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil) throws {
         try manifest.validate()
@@ -150,13 +202,13 @@ struct Destination {
         self.payload = payload
         let single = manifest.roots.count == 1
         self.single = single
-        try Self.ensureFolder(stage)
-        if !single { try Self.ensureFolder(payload) }
+        var directories = [(stage, try Self.ensureFolder(stage))]
+        if !single { directories.append((payload, try Self.ensureFolder(payload))) }
         var offsets: [String: Int64] = [:]
         for entry in manifest.entries {
             let target = Self.location(entry, payload: payload, single: single)
             if entry.directory {
-                try Self.ensureFolder(target)
+                directories.append((target, try Self.ensureFolder(target)))
             } else {
                 var info = stat()
                 if lstat(target.path, &info) == 0 {
@@ -168,6 +220,7 @@ struct Destination {
                 }
             }
         }
+        self.directories = directories
         self.offsets = offsets
         let needed = manifest.total - offsets.values.reduce(0, +)
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
@@ -182,13 +235,18 @@ struct Destination {
         return relative.isEmpty ? payload : payload.appendingPathComponent(relative)
     }
 
-    private static func ensureFolder(_ url: URL) throws {
+    private static func ensureFolder(_ url: URL) throws -> FileIdentity {
         if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        return try folderIdentity(url)
+    }
+
+    private static func folderIdentity(_ url: URL) throws -> FileIdentity {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
               info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
+        return FileIdentity(info)
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
@@ -210,24 +268,75 @@ struct Destination {
         return handle
     }
 
-    func publish() throws -> URL {
-        let name = single ? manifest.entries[0].path : "BoltTransfer Files"
-        let isDirectory = !single || manifest.entries[0].directory
-        if isDirectory {
+    func verify(_ file: FileHandle, item: Entry, expected: Data, digest: (FileHandle, Entry) throws -> Data) throws {
+        try file.synchronize()
+        let version = try StagedVersion(file, item: item)
+        try file.seek(toOffset: 0)
+        let actual = try digest(file, item)
+        let target = Self.location(item, payload: payload, single: single)
+        guard try StagedVersion(file, item: item) == version, version.identity.matchesRegularFile(target) else {
+            throw BoltError("A staged file changed during verification.")
+        }
+        guard actual == expected else {
+            try file.truncate(atOffset: 0)
+            throw BoltError("SHA-256 verification failed. Retry to resend the damaged file.")
+        }
+        verified[item.path] = (version, actual)
+    }
+
+    private func reopenVerified(_ item: Entry) throws -> FileHandle {
+        let target = Self.location(item, payload: payload, single: single)
+        guard let proof = verified[item.path], proof.version.identity.matchesRegularFile(target) else {
+            throw BoltError("A verified file is missing or was replaced.")
+        }
+        let file = try openFile(target, writing: false)
+        guard try StagedVersion(file, item: item) == proof.version else {
+            throw BoltError("A staged file changed after verification.")
+        }
+        return file
+    }
+
+    private func validatePayload(rehash: (FileHandle, Entry) throws -> Data) throws {
+        let files = manifest.files
+        // Finish any slow fallback reads before the final tree and version
+        // checks. Never hold open more than one payload file at a time.
+        for item in files where verified[item.path]?.version.generation == nil {
+            let file = try reopenVerified(item)
+            defer { try? file.close() }
+            guard try rehash(file, item) == verified[item.path]?.digest else {
+                throw BoltError("A staged file changed after verification.")
+            }
+        }
+        for directory in directories {
+            guard try Self.folderIdentity(directory.url) == directory.identity else {
+                throw BoltError("A staging folder was replaced.")
+            }
+        }
+        if !single || manifest.entries[0].directory {
             let actual = try FileManager.default.subpathsOfDirectory(atPath: payload.path)
             let expected = manifest.entries.dropFirst(single ? 1 : 0).map {
                 $0.path.split(separator: "/").dropFirst(single ? 1 : 0).joined(separator: "/")
             }
-            guard Set(actual) == Set(expected) else {
+            guard actual.count == expected.count, Set(actual) == Set(expected) else {
                 throw BoltError("Unexpected files were found in the staging folder.")
             }
         }
+        for item in files { try reopenVerified(item).close() }
+    }
+
+    func publish(rehash: (FileHandle, Entry) throws -> Data) throws -> URL {
+        let name = single ? manifest.entries[0].path : "BoltTransfer Files"
+        let isDirectory = !single || manifest.entries[0].directory
         let ext = isDirectory ? "" : (name as NSString).pathExtension
         let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
         for index in 1...10000 {
             let suffix = index == 1 ? "" : " \(index)"
             let filename = stem + suffix + (ext.isEmpty ? "" : "." + ext)
             let url = folder.appendingPathComponent(filename)
+            // Skip known collisions cheaply. RENAME_EXCL still decides races.
+            var info = stat()
+            if lstat(url.path, &info) == 0 { continue }
+            try validatePayload(rehash: rehash)
             if renamex_np(payload.path, url.path, UInt32(RENAME_EXCL)) == 0 {
                 _ = rmdir(stage.path)
                 return url

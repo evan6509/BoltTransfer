@@ -144,7 +144,7 @@ final class Session {
         try wire.check()
         var result: URL?
         if let destination {
-            result = try destination.publish()
+            result = try destination.publish(rehash: stagedDigest)
             try wire.signal(.done)
             try? wire.expect(.receipt)
         } else {
@@ -209,15 +209,14 @@ final class Session {
         }
         if let began { activeTime += now - began }
         let expected = try wire.read(.digest)
-        try file.synchronize()
-        try file.seek(toOffset: 0)
+        try destination.verify(file, item: item, expected: expected, digest: stagedDigest)
+        try wire.signal(.verified)
+    }
+
+    private func stagedDigest(_ file: FileHandle, _ item: Entry) throws -> Data {
         var hash = SHA256()
         try hashBytes(file, count: item.size, hash: &hash, label: "Verifying SHA-256…", detail: item.path)
-        guard Data(hash.finalize()) == expected else {
-            try file.truncate(atOffset: 0)
-            throw BoltError("SHA-256 verification failed. Retry to resend the damaged file.")
-        }
-        try wire.signal(.verified)
+        return Data(hash.finalize())
     }
 
     private func hashBytes(_ file: FileHandle, count: Int64, hash: inout SHA256, label: String, detail: String) throws {
