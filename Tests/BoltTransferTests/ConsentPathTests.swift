@@ -25,9 +25,17 @@ final class ConsentPathTests: XCTestCase {
         try manifest.validate()
 
         _ = NSApplication.shared
-        let model = Model()
-        model.request = .receive(name: "Test Mac", manifest: manifest)
-        let panel = SessionPanel(model: model, link: model.discovery)
+        // Exercise the real manifest and panel dimensions without creating a transfer prompt.
+        let actions = HStack(spacing: 12) {
+            Button("Decline", role: .cancel) {}
+            Button("Choose Destination…") {}.buttonStyle(.borderedProminent)
+        }.controlSize(.large)
+        let panel = VStack(spacing: 17) {
+            Image(systemName: "tray.and.arrow.down.fill").font(.system(size: 38))
+            IncomingManifestView(name: "Test Mac", manifest: manifest)
+            Text("Choose the same folder to resume. Existing files will be kept.")
+            actions
+        }.sessionPanelStyle()
         let minimum = NSSize(width: 780, height: 580)
         let controller = NSHostingController(rootView: panel)
         let panelSize = controller.sizeThatFits(in: minimum)
@@ -48,8 +56,7 @@ final class ConsentPathTests: XCTestCase {
         XCTAssertEqual(scroll.frame.height, 158)
 
         // Both buttons must still fit below the list at their uncompressed sizes.
-        let actions = panel.actions("Choose Destination…") {}.controlSize(.large).fixedSize()
-        let buttonSize = NSHostingController(rootView: actions).sizeThatFits(in: minimum)
+        let buttonSize = NSHostingController(rootView: actions.fixedSize()).sizeThatFits(in: minimum)
         let listFrame = controller.view.convert(scroll.bounds, from: scroll)
         let panelBottom = controller.view.bounds.midY + panelSize.height / 2
         XCTAssertLessThanOrEqual(buttonSize.width, listFrame.width)

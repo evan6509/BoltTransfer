@@ -38,6 +38,34 @@ struct ConnectionSettings: View {
     }
 }
 
+struct IncomingManifestView: View {
+    let name: String
+    let manifest: Manifest
+
+    var body: some View {
+        Text("Files from \(name)").font(.title2.bold())
+        Text("\(manifest.files.count) files · \(sizeText(manifest.total))")
+        List(manifest.entries, id: \.path) { entry in
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: entry.directory ? "folder" : "doc")
+                    .accessibilityLabel(entry.directory ? "Folder" : "File")
+                Text(verbatim: entry.path)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                if !entry.directory {
+                    Text(sizeText(entry.size)).foregroundStyle(.secondary).fixedSize()
+                }
+            }
+        }
+        .listStyle(.plain).scrollContentBackground(.hidden)
+        .frame(maxHeight: 158).outlined()
+        .accessibilityLabel("Incoming files and folders")
+        .help("Use Page Up and Page Down to review the full paths.")
+    }
+}
+
 struct SessionPanel: View {
     @ObservedObject var model: Model
     @ObservedObject var link: Discovery
@@ -55,26 +83,7 @@ struct SessionPanel: View {
                     actions("Codes Match") { model.answer(.allow) }
                 case .receive(let name, let manifest):
                     icon("tray.and.arrow.down.fill")
-                    Text("Files from \(name)").font(.title2.bold())
-                    Text("\(manifest.files.count) files · \(sizeText(manifest.total))")
-                    List(manifest.entries, id: \.path) { entry in
-                        HStack(alignment: .firstTextBaseline) {
-                            Image(systemName: entry.directory ? "folder" : "doc")
-                                .accessibilityLabel(entry.directory ? "Folder" : "File")
-                            Text(verbatim: entry.path)
-                                .multilineTextAlignment(.leading)
-                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                            Spacer(minLength: 0)
-                            if !entry.directory {
-                                Text(sizeText(entry.size)).foregroundStyle(.secondary).fixedSize()
-                            }
-                        }
-                    }
-                    .listStyle(.plain).scrollContentBackground(.hidden)
-                    .frame(maxHeight: 158).outlined()
-                    .accessibilityLabel("Incoming files and folders")
-                    .help("Use Page Up and Page Down to review the full paths.")
+                    IncomingManifestView(name: name, manifest: manifest)
                     Text("Choose the same folder to resume. Existing files will be kept.").foregroundStyle(.secondary)
                     actions("Choose Destination…") { model.chooseDestination() }
                 case .benchmark(let name):
@@ -123,10 +132,7 @@ struct SessionPanel: View {
                 Button("Cancel", role: .cancel) { model.cancel() }
             }
         }
-        .multilineTextAlignment(.center).padding(27).frame(width: 415)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 21))
-        .shadow(color: .black.opacity(0.17), radius: 22, y: 10)
-        .controlSize(.large)
+        .sessionPanelStyle()
     }
 
     func icon(_ name: String, color: Color = .blue) -> some View {
@@ -138,5 +144,14 @@ struct SessionPanel: View {
             Button("Decline", role: .cancel) { model.decline() }
             Button(title, action: perform).buttonStyle(.borderedProminent)
         }
+    }
+}
+
+extension View {
+    func sessionPanelStyle() -> some View {
+        multilineTextAlignment(.center).padding(27).frame(width: 415)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 21))
+            .shadow(color: .black.opacity(0.17), radius: 22, y: 10)
+            .controlSize(.large)
     }
 }
