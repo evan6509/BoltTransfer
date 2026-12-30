@@ -105,7 +105,7 @@ struct Selection {
 
     func source(_ item: Entry) throws -> FileHandle {
         guard let url = urls[item.path] else { throw BoltError("Missing source file.") }
-        let handle = try openFile(url, writing: false)
+        let handle = try openFile(url, writing: false).handle
         try verifySource(handle, item)
         return handle
     }
@@ -119,7 +119,7 @@ struct Selection {
     }
 }
 
-private func openFile(_ url: URL, writing: Bool) throws -> FileHandle {
+private func openFile(_ url: URL, writing: Bool) throws -> (handle: FileHandle, info: stat) {
     let flags = (writing ? O_RDWR | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
     let fd = Darwin.open(url.path, flags, 0o600)
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -129,7 +129,7 @@ private func openFile(_ url: URL, writing: Bool) throws -> FileHandle {
         Darwin.close(fd)
         throw BoltError("A transfer file is unsafe to open.")
     }
-    return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    return (FileHandle(fileDescriptor: fd, closeOnDealloc: true), info)
 }
 
 struct Destination {
@@ -153,6 +153,7 @@ struct Destination {
         try Self.ensureFolder(stage)
         if !single { try Self.ensureFolder(payload) }
         var offsets: [String: Int64] = [:]
+        var needed = manifest.total
         for entry in manifest.entries {
             let target = Self.location(entry, payload: payload, single: single)
             if entry.directory {
@@ -163,18 +164,27 @@ struct Destination {
                     guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
                           info.st_size <= entry.size else { throw BoltError("An unsafe partial file was found.") }
                     offsets[entry.path] = info.st_size
+                    needed -= min(entry.size, Self.allocatedBytes(info) ?? info.st_size)
                 } else if errno != ENOENT {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             }
         }
         self.offsets = offsets
-        let needed = manifest.total - offsets.values.reduce(0, +)
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
             .volumeAvailableCapacity.map(Int64.init)
         guard let available, available >= needed else {
             throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
         }
+    }
+
+    private static func allocatedBytes(_ info: stat) -> Int64? {
+        // Darwin counts allocated blocks in 512-byte units, including reservations past EOF.
+        // If the count falls short of EOF, holes can hide reservations. Budget for
+        // the unwritten suffix and let writes allocate it to avoid duplicate reservations.
+        let (bytes, overflow) = info.st_blocks.multipliedReportingOverflow(by: Int64(S_BLKSIZE))
+        guard !overflow, bytes >= info.st_size else { return nil }
+        return bytes
     }
 
     private static func location(_ item: Entry, payload: URL, single: Bool) -> URL {
@@ -192,17 +202,15 @@ struct Destination {
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
-        let handle = try openFile(Self.location(item, payload: payload, single: single), writing: true)
+        let (handle, info) = try openFile(Self.location(item, payload: payload, single: single), writing: true)
         let offset = try handle.seekToEnd()
-        guard offset == UInt64(offsets[item.path, default: 0]) else {
+        guard info.st_size == offsets[item.path, default: 0], offset == info.st_size else {
             throw BoltError("The partial file changed. Retry this transfer.")
         }
-        let remaining = item.size - Int64(offset)
-        if remaining > 0 {
-            // Reserve blocks where the volume supports it. Never extend EOF
-            // until bytes arrive, because EOF is the restart checkpoint.
+        if let allocated = Self.allocatedBytes(info), allocated < item.size {
+            // F_PEOFPOSMODE appends to the physical allocation. Logical EOF stays the checkpoint.
             var allocation = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE,
-                                      fst_offset: 0, fst_length: remaining, fst_bytesalloc: 0)
+                                      fst_offset: 0, fst_length: item.size - allocated, fst_bytesalloc: 0)
             if fcntl(handle.fileDescriptor, F_PREALLOCATE, &allocation) != 0 && errno == ENOSPC {
                 throw BoltError("The destination disk is full.")
             }
