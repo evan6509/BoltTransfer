@@ -178,16 +178,23 @@ extension TransferTests {
         let connected = expectation(description: "TLS on discovered endpoint")
         var serverCode: String?
         var endpoint: NWEndpoint?
+        let destination = inbox!
         listener.newConnectionHandler = { connection in
             let server = TCPWire(connection, interface: interface)
             guard (try? server.prepareIncoming()) != nil else { server.cancel(); return }
-            defer { server.cancel(); connected.fulfill() }
-            do {
-                serverCode = try server.start()
-                try server.expect(.hello)
-                try server.expect(.paired)
-                try server.signal(.paired)
-            } catch { XCTFail(error.localizedDescription) }
+            defer { connected.fulfill() }
+            let receiver = Session(wire: server, name: "Test Mac", ask: { request in
+                switch request {
+                case .pair(let name, let code):
+                    XCTAssertEqual(name, "Sender")
+                    serverCode = code
+                    return .allow
+                case .receive: return .save(destination)
+                case .benchmark: return .deny
+                }
+            }, update: { _ in })
+            do { _ = try receiver.run(.receive) }
+            catch { XCTFail(error.localizedDescription) }
         }
         let params = NWParameters()
         params.requiredInterface = interface
@@ -213,13 +220,18 @@ extension TransferTests {
         }
         wait(for: [found], timeout: 5)
         let connection = NWConnection(to: try XCTUnwrap(endpoint), using: SecureLink.parameters(interface: interface))
-        let client = TCPWire(connection, interface: interface)
-        defer { client.cancel() }
-        let code = try client.start()
-        try client.signal(.hello)
-        try client.signal(.paired)
-        try client.expect(.paired)
+        var senderCode: String?
+        let sender = Session(wire: TCPWire(connection, interface: interface), name: "Sender", ask: { request in
+            guard case .pair(let name, let code) = request else { return .deny }
+            XCTAssertEqual(name, "Test Mac")
+            senderCode = code
+            return .allow
+        }, update: { _ in })
+        let file = base.appendingPathComponent("hello.txt")
+        try Data("Hello".utf8).write(to: file)
+        _ = try sender.run(.send([file]))
         wait(for: [connected], timeout: 5)
-        XCTAssertEqual(code, serverCode)
+        XCTAssertNotNil(senderCode)
+        XCTAssertEqual(senderCode, serverCode)
     }
 }
