@@ -53,6 +53,7 @@ final class Session {
     static let testSize: Int64 = 1 << 30
     private let wire: Wire
     private let name: String
+    private let uptime: () -> TimeInterval
     private let ask: (Request) -> Decision
     private let update: (Status) -> Void
     private var peer = ""
@@ -60,11 +61,13 @@ final class Session {
     private var last: TimeInterval = 0
     private var activeTime: TimeInterval = 0
     private var resumed: Int64 = 0
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private var now: TimeInterval { uptime() }
 
-    init(wire: Wire, name: String, ask: @escaping (Request) -> Decision, update: @escaping (Status) -> Void) {
+    init(wire: Wire, name: String, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         ask: @escaping (Request) -> Decision, update: @escaping (Status) -> Void) {
         self.wire = wire
         self.name = name
+        self.uptime = uptime
         self.ask = ask
         self.update = update
     }
@@ -194,20 +197,19 @@ final class Session {
         if offset > 0 {
             update(Status(label: "Resuming…", completed: completed + offset, total: total, detail: item.path))
         }
+        // Version 1 has no signal between the sender hashing the prefix and sending the first block.
+        let began = now
         var position = offset
-        var began: TimeInterval?
         while position < item.size {
-            if began == nil && offset == 0 { began = now }
             try autoreleasepool {
                 let block = try wire.read(.payload)
-                if began == nil { began = now }
                 guard !block.isEmpty, block.count <= item.size - position else { throw BoltError("Invalid data length.") }
                 try file.write(contentsOf: block)
                 position += Int64(block.count)
             }
-            report("Receiving", completed + position, total, began ?? now, item.path)
+            report("Receiving", completed + position, total, began, item.path)
         }
-        if let began { activeTime += now - began }
+        if offset < item.size { activeTime += now - began }
         let expected = try wire.read(.digest)
         try file.synchronize()
         try file.seek(toOffset: 0)
