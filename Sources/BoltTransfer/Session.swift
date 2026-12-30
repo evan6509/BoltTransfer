@@ -27,6 +27,16 @@ struct Status {
     var detail: String = ""
 }
 
+struct DeliveryUnconfirmed: LocalizedError {
+    var errorDescription: String? {
+        "The receiving Mac may have saved the files. Check its history or destination folder before sending again."
+    }
+}
+
+enum ReceiptWarning: String, Codable {
+    case missing, sendFailed
+}
+
 struct Outcome {
     let title: String
     let peer: String
@@ -36,6 +46,7 @@ struct Outcome {
     let destination: URL?
     let benchmark: Bool
     let resumed: Int64
+    var receiptWarning: ReceiptWarning?
 }
 
 private struct Hello: Codable {
@@ -121,6 +132,7 @@ final class Session {
             try wire.signal(.accept)
             return try transfer(offer.manifest, selection: nil, destination: destination)
         } catch {
+            if error is DeliveryUnconfirmed || error is PeerFailure { throw error }
             let message = (error as? BoltError)?.message ?? "The other Mac couldn’t complete the transfer."
             try? wire.send(.failure, Data(message.utf8.prefix(1024)))
             throw error
@@ -141,19 +153,34 @@ final class Session {
             }
             completed += item.size
         }
-        try wire.check()
         var result: URL?
+        var receiptWarning: ReceiptWarning?
+        // Once publish() succeeds or the sender receives .done, a lost
+        // acknowledgment must never prompt a retry of the saved files.
         if let destination {
+            try wire.check()
             result = try destination.publish()
-            try wire.signal(.done)
-            try? wire.expect(.receipt)
+            do {
+                try wire.signal(.done)
+                try wire.expect(.receipt)
+            } catch {
+                receiptWarning = .missing
+            }
         } else {
-            try wire.expect(.done)
-            try wire.signal(.receipt)
+            do {
+                try wire.check()
+                try wire.expect(.done)
+            } catch {
+                if error is PeerFailure { throw error }
+                throw DeliveryUnconfirmed()
+            }
+            do { try wire.signal(.receipt) }
+            catch { receiptWarning = .sendFailed }
         }
         return Outcome(title: manifest.title, peer: peer, bytes: total,
                        rate: Double(total - resumed) / max(0.001, activeTime),
-                       elapsed: now - start, destination: result, benchmark: false, resumed: resumed)
+                       elapsed: now - start, destination: result, benchmark: false, resumed: resumed,
+                       receiptWarning: receiptWarning)
     }
 
     private func sendFile(_ item: Entry, selection: Selection, completed: Int64, total: Int64) throws {

@@ -9,6 +9,11 @@ struct BoltError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+// A v1 failure frame is an explicit rejection, distinct from losing the connection.
+struct PeerFailure: LocalizedError {
+    let errorDescription: String?
+}
+
 // The certificate is ephemeral. Both operators must authenticate the actual
 // TLS session by comparing its exporter code before any manifest is shared.
 enum SecureLink {
@@ -271,7 +276,7 @@ final class TCPWire: Wire, @unchecked Sendable {
             throw BoltError("Invalid or incompatible transfer message.")
         }
         let data = try exact(length, timeout: timeout)
-        if type == .failure { throw BoltError(String(decoding: data, as: UTF8.self)) }
+        if type == .failure { throw PeerFailure(errorDescription: String(decoding: data, as: UTF8.self)) }
         return data
     }
 }
