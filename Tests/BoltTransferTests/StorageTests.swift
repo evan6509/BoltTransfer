@@ -30,28 +30,36 @@ final class StorageTests: XCTestCase {
         let item = entry("movie.mov", size: 64_000_000_000)
         let manifest = Manifest(entries: [item])
         XCTAssertThrowsError(try Destination(manifest, in: root, capacity: 63_999_999_999))
-        let destination = try Destination(manifest, in: root, capacity: item.size)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.payload.path))
-        try Data([42]).write(to: destination.payload)
+        let payload = try Destination(manifest, in: root, capacity: item.size).payload
+        XCTAssertFalse(FileManager.default.fileExists(atPath: payload.path))
+        try Data([42]).write(to: payload)
         let resumed = try Destination(manifest, in: root, capacity: item.size - 1)
         XCTAssertEqual(resumed.offsets[item.path], 1)
     }
 
     func testLinkRejection() throws {
-        let destination = try Destination(Manifest(entries: [entry("sample")]), in: root)
+        let manifest = Manifest(entries: [entry("sample")])
         let other = root.appendingPathComponent("private")
         try Data([7]).write(to: other)
-        try FileManager.default.createSymbolicLink(at: destination.payload, withDestinationURL: other)
-        XCTAssertThrowsError(try Selection.scan([destination.payload]))
-        XCTAssertThrowsError(try Destination(destination.manifest, in: root))
-        XCTAssertThrowsError(try destination.partial(entry("sample")))
+        do {
+            let destination = try Destination(manifest, in: root)
+            try FileManager.default.createSymbolicLink(at: destination.payload, withDestinationURL: other)
+            XCTAssertThrowsError(try Selection.scan([destination.payload]))
+            XCTAssertThrowsError(try destination.partial(entry("sample")))
+        }
+        XCTAssertThrowsError(try Destination(manifest, in: root)) {
+            XCTAssertTrue($0.localizedDescription.contains("unsafe partial file"))
+        }
         XCTAssertEqual(try Data(contentsOf: other), Data([7]))
     }
 
     func testStaleStageContents() throws {
         let destination = try Destination(Manifest(entries: [entry("folder", folder: true)]), in: root)
         try Data().write(to: destination.payload.appendingPathComponent("extra"))
-        XCTAssertThrowsError(try destination.publish())
+        XCTAssertThrowsError(try destination.publish { _, _ in
+            XCTFail("Expected no files")
+            return Data()
+        })
     }
 
     func testChangedSource() throws {

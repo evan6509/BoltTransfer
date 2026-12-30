@@ -16,7 +16,11 @@ Thunderbolt is the default at launch. For optional Ethernet, explicitly select *
 
 Cancel on either Mac or reconnect after a disconnect. Resend the same unchanged selection and choose the same destination folder. Pairing and approval are required again. The receiver announces the saved length of each partial file and the sender rehashes its prefix before continuing. If a SHA-256 digest differs, that partial is reset and the next attempt resends it. Originals remain on the sender.
 
-Incomplete transfers occupy space inside hidden `.bolttransfer-<id>.partial` directories in the selected destination. If you no longer want to resume, use Command-Shift-Period in Finder to see hidden items and remove only the corresponding partial directory while the app is idle. Clearing history does not delete files or partials. The last 100 completed transfers and tests are stored locally in app preferences, including device names and received paths.
+Version 1 sends no progress messages while hashing. When waiting for a resumed transfer to start, a file to verify or the receiver to recheck files before publication, BoltTransfer allows 15 minutes to 24 hours based on the bytes to hash at 32 MiB/s. You can still cancel on either Mac. Update both Macs for long transfers because older builds still time out after 15 minutes of silence.
+
+Incomplete transfers normally use a hidden `.bolttransfer-<id>.partial` directory in the selected destination. Older receivers could mistake a child whose name starts with a combining mark for a second top-level item. When this changes the layout of a single folder, the updated receiver starts fresh in `.bolttransfer-<id>-unicode.partial` and resumes there on later retries. The original partial stays untouched and continues to use disk space, even after the new transfer succeeds.
+
+Use Command-Shift-Period in Finder to see hidden items. While the app is idle, remove only partial directories you have checked and no longer need. Clearing history does not delete files or partials. The last 100 completed transfers and tests are stored locally in app preferences, including device names and received paths.
 
 ## Build and check
 
@@ -44,6 +48,8 @@ Each pull request merged into `main` triggers the release workflow for that exac
 
 The initial version is `v0.1.0`. Each new merge increments the highest stable tag’s patch number. Increase `CFBundleShortVersionString` in `Resources/Info.plist` to start a higher minor or major series. Reruns reuse the version already tagged at the merged commit. Release builds write that version into the packaged Info.plist before signing.
 
+If a run fails before tagging and a later commit containing that merge gets a stable `vX.Y.Z` tag, the release workflow refuses to package or publish the older merge and names the superseding tag. Even when a retry reuses the original ZIP and version, the publish job checks fresh Git history and leaves any draft for the superseded merge untouched. Retry the tagged merge if needed. Avoid rerunning superseded workflows that predate this check. PR CI and local builds can still package older revisions.
+
 ## Implementation and limits
 
 - Discovery reads SystemConfiguration bridge membership and checks each member’s I/O Registry parent for Thunderbolt IP hardware. It uses the bridge’s live link state and scoped IPv4 or IPv6 address so a direct link works even when the default network path lists only Wi-Fi. Network.framework browsing, listening and connections require the chosen interface. Local Bonjour advertisements contain a launch ID, display name, version and supported mode. Unsupported bridge hardware or configurations fail closed.
@@ -54,7 +60,9 @@ The initial version is `v0.1.0`. Each new merge increments the highest stable ta
 
 ## Measure on two Macs
 
-**Link Test** sends 1 GiB in the chosen direction over a single encrypted stream, without disk I/O. Repeat from the other Mac. Transfer history shows the payload rate and elapsed transfer time including final verification, excluding discovery and approval. Rates use decimal MB/s and GB/s. For resumed transfers the payload rate counts only newly sent bytes.
+**Link Test** sends 1 GiB in the chosen direction over a single encrypted stream, without disk I/O. Repeat from the other Mac. Transfer history shows the payload rate and elapsed transfer time including final verification, excluding discovery and approval. Rates use decimal MB/s and GB/s.
+
+For resumed transfers the payload rate counts only newly sent bytes. The receiver times the wait for the first new block. Version 1 does not signal when the sender finishes hashing the saved prefix, so that wait can include hashing time and lower the receiver’s reported rate.
 
 For a raw baseline with `iperf3` installed on each Mac, run `Scripts/benchmark.sh server` on one and `Scripts/benchmark.sh client <bridge-IPv4>` on the other using the server’s printed address. This optional diagnostic requires a Thunderbolt IPv4 address and an English network port label. Stop the server with Control-C. The script checks the route and compares one and four TCP streams in both directions. The app itself requires no IP entry.
 

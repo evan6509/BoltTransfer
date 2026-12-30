@@ -9,6 +9,11 @@ struct BoltError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+// A v1 failure frame is an explicit rejection, distinct from losing the connection.
+struct PeerFailure: LocalizedError {
+    let errorDescription: String?
+}
+
 // The certificate is ephemeral. Both operators must authenticate the actual
 // TLS session by comparing its exporter code before any manifest is shared.
 enum SecureLink {
@@ -94,17 +99,38 @@ enum SecureLink {
 
 enum Frame: UInt8 {
     case hello = 1, paired, offer, accept, offset, payload, digest, verified, done, failure, receipt
+
+    fileprivate func header(length: Int) -> Data {
+        Data([0x42, 0x54, 1, rawValue]) + withUnsafeBytes(of: UInt32(length).bigEndian) { Data($0) }
+    }
+
+    var readTimeout: Int { self == .hello || self == .receipt ? 20 : 900 }
+
+    // v1 has no progress frames during hashing. Budget one pass at 32 MiB/s,
+    // with the normal read timeout as a floor and a day as a hard ceiling.
+    func headerTimeout(afterHashing bytes: Int64) -> Int {
+        guard bytes > 0 else { return readTimeout }
+        guard self == .payload || self == .digest || self == .verified || self == .done else { return readTimeout }
+        let seconds = 1 + (bytes - 1) / (32 * 1024 * 1024)
+        return max(readTimeout, min(24 * 60 * 60, Int(seconds)))
+    }
 }
 
 protocol Wire: AnyObject {
     func start() throws -> String
     func send(_ frame: Frame, _ data: Data) throws
     func read(_ expected: Frame) throws -> Data
+    func read(_ expected: Frame, afterHashing bytes: Int64) throws -> Data
     func cancel()
     func check() throws
 }
 
 extension Wire {
+    // Wires without read deadlines need no special handling for a silent peer.
+    func read(_ expected: Frame, afterHashing bytes: Int64) throws -> Data {
+        try read(expected)
+    }
+
     func put<T: Encodable>(_ frame: Frame, _ value: T) throws {
         try send(frame, JSONEncoder().encode(value))
     }
@@ -114,27 +140,33 @@ extension Wire {
     }
 
     func signal(_ frame: Frame) throws { try send(frame, Data()) }
-    func expect(_ frame: Frame) throws {
-        guard try read(frame).isEmpty else { throw BoltError("Unexpected control message.") }
+    func expect(_ frame: Frame, afterHashing bytes: Int64 = 0) throws {
+        guard try read(frame, afterHashing: bytes).isEmpty else { throw BoltError("Unexpected control message.") }
     }
 }
 
-private final class Completion<Value>: @unchecked Sendable {
+final class Completion<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private let ready = DispatchSemaphore(value: 0)
     private var result: Result<Value, Error>?
+    var isFinished: Bool { lock.withLock { result != nil } }
 
-    func finish(_ value: Result<Value, Error>) {
+    @discardableResult
+    func finish(_ value: Result<Value, Error>) -> Bool {
         lock.withLock {
-            guard result == nil else { return }
+            guard result == nil else { return false }
             result = value
             ready.signal()
+            return true
         }
     }
 
-    func wait(_ seconds: Int) throws -> Value {
-        guard ready.wait(timeout: .now() + .seconds(seconds)) == .success else {
-            throw BoltError("The other Mac stopped responding. Check the cable and retry.")
+    func wait(until deadline: DispatchTime,
+              timeoutMessage: String = "The other Mac stopped responding. Check the cable and retry.",
+              onTimeout: () -> Void = {}) throws -> Value {
+        // A callback can win the race between the semaphore deadline and finish().
+        if ready.wait(timeout: deadline) == .timedOut, finish(.failure(BoltError(timeoutMessage))) {
+            onTimeout()
         }
         return try lock.withLock { try result!.get() }
     }
@@ -145,29 +177,37 @@ private final class Completion<Value>: @unchecked Sendable {
 final class TCPWire: Wire, @unchecked Sendable {
     static let chunk = 2 * 1024 * 1024
     static let controlLimit = 8 * 1024 * 1024
+
+    struct Timeouts {
+        var start: TimeInterval = 20
+        var send: TimeInterval = 120
+        var readDeadline: (Int) -> DispatchTime = { .now() + .seconds($0) }
+    }
+
     private let connection: NWConnection
     private let interface: NWInterface
+    private let timeouts: Timeouts
     private let queue = DispatchQueue(label: "BoltTransfer.network", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
-    private var disconnect: (() -> Void)?
-    var onDisconnect: (() -> Void)? {
-        get { lock.withLock { disconnect } }
-        set { lock.withLock { disconnect = newValue } }
-    }
+    private var interruptConsent: (() -> Void)?
+    private var headers: [Completion<Data>] = [] // At most an early .paired and one pending header.
     private var code: String?
     private var greeting: Data?
 
     // Network.framework may race multiple addresses for one Bonjour name.
-    // Only the winning connection will carry a BoltTransfer greeting.
+    // Only admit a valid greeting and replay its original bytes to Session.
     func prepareIncoming() throws {
         _ = try start()
-        greeting = try read(.hello)
+        let data = try read(.hello)
+        _ = try Hello.decode(data)
+        greeting = data
     }
 
-    init(_ connection: NWConnection, interface: NWInterface) {
+    init(_ connection: NWConnection, interface: NWInterface, timeouts: Timeouts = Timeouts()) {
         self.connection = connection
         self.interface = interface
+        self.timeouts = timeouts
     }
 
     func start() throws -> String {
@@ -189,7 +229,7 @@ final class TCPWire: Wire, @unchecked Sendable {
                 self.cancel()
             case .cancelled:
                 gate.finish(.failure(BoltError("Connection closed.")))
-                self.onDisconnect?()
+                self.cancel()
             default: break
             }
         }
@@ -201,7 +241,7 @@ final class TCPWire: Wire, @unchecked Sendable {
             if !viable { self?.cancel() }
         }
         connection.start(queue: queue)
-        try gate.wait(20)
+        try wait(gate, until: .now() + timeouts.start)
         let value = try SecureLink.code(for: connection)
         code = value
         return value
@@ -219,8 +259,62 @@ final class TCPWire: Wire, @unchecked Sendable {
     }
 
     func cancel() {
-        lock.withLock { stopped = true }
-        connection.cancel()
+        lock.withLock { stopLocked() }
+    }
+
+    private func wait<T>(_ gate: Completion<T>, until deadline: DispatchTime) throws -> T {
+        try gate.wait(until: deadline) {
+            // Pending I/O can still consume or emit bytes. Abandon the stream before unwinding.
+            lock.withLock { stopLocked(force: true) }
+        }
+    }
+
+    private func stopLocked(force: Bool = false) {
+        guard !stopped else { return }
+        stopped = true
+        interruptConsent?()
+        headers.removeAll()
+        if force { connection.forceCancel() }
+        else { connection.cancel() }
+    }
+
+    // The session worker owns the stream. While it's waiting on the UI, lend
+    // the next header read to the prompt, then hand it back to read(_:).
+    func withConsent<T>(pairing: Bool, decision: Completion<T>, wait: () throws -> T) rethrows -> T {
+        lock.withLock {
+            interruptConsent = {
+                decision.finish(.failure(BoltError("The other Mac disconnected or cancelled.")))
+            }
+            // A link-test prompt can inherit the read following an early .paired.
+            if stopped { interruptConsent?() }
+            else if headers.first?.isFinished == true { stopLocked() }
+            else if headers.isEmpty { watchHeader(pairing: pairing) }
+        }
+        defer { lock.withLock { interruptConsent = nil } }
+        return try wait()
+    }
+
+    // Called under lock. Only an empty .paired is legal before local consent.
+    // Keep watching after it so a subsequent cancellation also wakes the UI.
+    private func watchHeader(pairing: Bool) {
+        let gate = Completion<Data>()
+        headers.append(gate)
+        connection.receive(minimumIncompleteLength: 8, maximumLength: 8) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            self.lock.withLock {
+                if let data, data.count == 8 {
+                    gate.finish(.success(data))
+                } else {
+                    gate.finish(.failure(error ?? BoltError("The other Mac disconnected.")))
+                }
+                guard !self.stopped, self.interruptConsent != nil else { return }
+                if pairing, !complete, error == nil, data == Frame.paired.header(length: 0) {
+                    self.watchHeader(pairing: false)
+                } else {
+                    self.stopLocked()
+                }
+            }
+        }
     }
 
     func send(_ frame: Frame, _ data: Data) throws {
@@ -228,7 +322,7 @@ final class TCPWire: Wire, @unchecked Sendable {
         guard data.count <= (frame == .payload ? Self.chunk : Self.controlLimit) else {
             throw BoltError("Too many items in this transfer. Try a smaller selection.")
         }
-        let header = Data([0x42, 0x54, 1, frame.rawValue]) + withUnsafeBytes(of: UInt32(data.count).bigEndian) { Data($0) }
+        let header = frame.header(length: data.count)
         let gate = Completion<Void>()
         connection.batch {
             if !data.isEmpty { connection.send(content: header, completion: .idempotent) }
@@ -236,10 +330,12 @@ final class TCPWire: Wire, @unchecked Sendable {
                 if let error { gate.finish(.failure(error)) } else { gate.finish(.success(())) }
             })
         }
-        try gate.wait(120)
+        try wait(gate, until: .now() + timeouts.send)
     }
 
     private func exact(_ count: Int, timeout: Int) throws -> Data {
+        // Share a single deadline across all fragments of this header or body.
+        lazy var deadline = timeouts.readDeadline(timeout)
         var buffer = Data()
         while buffer.count < count {
             try check()
@@ -249,7 +345,7 @@ final class TCPWire: Wire, @unchecked Sendable {
                 if let data, !data.isEmpty { gate.finish(.success(data)) }
                 else { gate.finish(.failure(error ?? BoltError("The other Mac disconnected."))) }
             }
-            let part = try gate.wait(timeout)
+            let part = try wait(gate, until: deadline)
             if part.count == count { return part }
             buffer.append(part)
         }
@@ -257,21 +353,28 @@ final class TCPWire: Wire, @unchecked Sendable {
     }
 
     func read(_ expected: Frame) throws -> Data {
+        try read(expected, afterHashing: 0)
+    }
+
+    func read(_ expected: Frame, afterHashing bytes: Int64) throws -> Data {
         try check()
         if expected == .hello, let data = greeting {
             greeting = nil
             return data
         }
-        let timeout = expected == .hello || expected == .receipt ? 20 : 900
-        let header = [UInt8](try exact(8, timeout: timeout))
+        let timeout = expected.headerTimeout(afterHashing: bytes)
+        let pending = lock.withLock { headers.isEmpty ? nil : headers.removeFirst() }
+        let headerData = try pending.map { try wait($0, until: timeouts.readDeadline(timeout)) }
+            ?? exact(8, timeout: timeout)
+        let header = [UInt8](headerData)
         let length = header.suffix(4).reduce(0) { ($0 << 8) | Int($1) }
         guard header.prefix(3) == [0x42, 0x54, 1], let type = Frame(rawValue: header[3]),
               type == expected || type == .failure,
               length <= (type == .payload ? Self.chunk : type == .failure || type == .hello ? 2048 : Self.controlLimit) else {
             throw BoltError("Invalid or incompatible transfer message.")
         }
-        let data = try exact(length, timeout: timeout)
-        if type == .failure { throw BoltError(String(decoding: data, as: UTF8.self)) }
+        let data = try exact(length, timeout: expected.readTimeout)
+        if type == .failure { throw PeerFailure(errorDescription: String(decoding: data, as: UTF8.self)) }
         return data
     }
 }

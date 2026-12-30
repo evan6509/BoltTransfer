@@ -50,17 +50,59 @@ struct Record: Identifiable, Codable {
     let elapsed: Double
     let destination: URL?
     let resumed: Int64
+    var receiptWarning: ReceiptWarning?
     var symbol: String { benchmark ? Page.benchmark.symbol : sent ? Page.send.symbol : Page.receive.symbol }
     var direction: String { sent ? "To " + peer : "From " + peer }
     var summary: String { "\(sizeText(bytes)) · \(speedText(rate)) · \(durationText(elapsed))" }
 }
 
-private final class Prompt {
-    let semaphore = DispatchSemaphore(value: 0)
-    var answer: Decision = .deny
-    func resolve(_ decision: Decision) {
-        answer = decision
-        semaphore.signal()
+enum RecipientSelection: Equatable {
+    case awaitingDiscovery
+    case unselected
+    case selected(Peer.ID)
+
+    mutating func update(for peers: [Peer]) {
+        // Only the first nonempty discovery can choose a recipient. Keep its ID across outages.
+        guard self == .awaitingDiscovery, !peers.isEmpty else { return }
+        self = peers.count == 1 ? .selected(peers[0].id) : .unselected
+    }
+
+    func resolve(in peers: [Peer]) -> Peer? {
+        guard case .selected(let id) = self else { return nil }
+        return peers.first { $0.id == id }
+    }
+}
+
+extension Outcome {
+    func record(sent: Bool, route: String) -> Record {
+        Record(title: title, peer: peer, sent: sent, benchmark: benchmark, route: route,
+               bytes: bytes, rate: rate, elapsed: elapsed, destination: destination,
+               resumed: resumed, receiptWarning: receiptWarning)
+    }
+}
+
+final class Prompt {
+    let request: Request
+    private let answer = Completion<Decision>()
+    var pending: Bool { !answer.isFinished }
+
+    init(_ request: Request) { self.request = request }
+
+    @discardableResult
+    func resolve(_ decision: Decision) -> Bool {
+        answer.finish(.success(decision))
+    }
+
+    func wait(on wire: TCPWire, present: @escaping () -> Void, dismiss: @escaping () -> Void) throws -> Decision {
+        let pairing: Bool
+        if case .pair = request { pairing = true } else { pairing = false }
+        return try wire.withConsent(pairing: pairing, decision: answer) {
+            DispatchQueue.main.async {
+                if self.pending { present() }
+            }
+            defer { DispatchQueue.main.async(execute: dismiss) }
+            return try answer.wait(until: .now() + 180, timeoutMessage: "Approval timed out.")
+        }
     }
 }
 
@@ -68,24 +110,26 @@ final class Model: ObservableObject {
     let discovery = Discovery()
     @Published var page = Page.send
     @Published var files = [URL]()
-    @Published var selectedID: String?
+    @Published var recipient = RecipientSelection.awaitingDiscovery
     @Published var receiving = true
-    @Published var request: Request?
+    @Published private(set) var prompt: Prompt?
     @Published var status: Status?
     @Published var result: Record?
-    @Published var issue: String?
+    @Published var issue: Error?
     @Published var history: [Record] = []
     @Published var setup = false
     private var active: TCPWire?
-    private var prompt: Prompt?
+    private var destinationPanel: NSOpenPanel?
     private var cancelled = false
+    private let defaults: UserDefaults
     private let historyKey = "transferHistory.v1"
     var busy: Bool { active != nil }
-    var selected: Peer? { discovery.peers.first { $0.id == selectedID } }
-    var overlay: Bool { status != nil || request != nil || result != nil || issue != nil }
+    var selected: Peer? { recipient.resolve(in: discovery.peers) }
+    var overlay: Bool { status != nil || prompt != nil || result != nil || issue != nil }
 
-    init() {
-        if let data = UserDefaults.standard.data(forKey: historyKey),
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: historyKey),
            let records = try? JSONDecoder().decode([Record].self, from: data) {
             history = records
         }
@@ -95,14 +139,15 @@ final class Model: ObservableObject {
             self.run(.receive, wire: wire)
         }
         discovery.disconnected = { [weak self] in
-            self?.answer(.deny)
             self?.active?.cancel()
         }
     }
 
     func add(_ urls: [URL]) {
-        guard !busy else { return }
-        for url in urls where url.isFileURL && !files.contains(url) { files.append(url) }
+        guard !busy, !urls.isEmpty else { return }
+        var seen = Set(files)
+        let additions = urls.filter { $0.isFileURL && seen.insert($0).inserted }
+        if !additions.isEmpty { files.append(contentsOf: additions) }
     }
 
     func pick() {
@@ -114,37 +159,44 @@ final class Model: ObservableObject {
         if panel.runModal() == .OK { add(panel.urls) }
     }
 
-    func chooseDestination() {
+    func chooseDestination(for prompt: Prompt) {
+        guard self.prompt === prompt, prompt.pending, destinationPanel == nil else { return }
         let panel = NSOpenPanel()
+        destinationPanel = panel
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.canChooseFiles = false
         panel.prompt = "Receive Here"
-        if panel.runModal() == .OK, let url = panel.url { answer(.save(url)) }
+        panel.begin { [weak self, weak panel] response in
+            guard let self, let panel, self.prompt === prompt, self.destinationPanel === panel else { return }
+            self.destinationPanel = nil
+            if response == .OK, let url = panel.url { self.answer(.save(url), for: prompt) }
+        }
     }
 
     func send() {
         guard !busy, let peer = selected, let wire = discovery.connect(to: peer) else {
-            issue = "The selected Mac is no longer available."
+            issue = BoltError("The selected Mac is no longer available.")
             return
         }
         run(page == .benchmark ? .benchmark : .send(files), wire: wire)
     }
 
-    func answer(_ decision: Decision) {
-        prompt?.resolve(decision)
-        prompt = nil
-        request = nil
+    private func dismiss(_ prompt: Prompt) {
+        guard self.prompt === prompt else { return }
+        self.prompt = nil
+        let panel = destinationPanel
+        destinationPanel = nil
+        panel?.cancel(nil)
     }
 
-    func decline() {
-        cancelled = true
-        answer(.deny)
+    func answer(_ decision: Decision, for prompt: Prompt) {
+        guard self.prompt === prompt, prompt.resolve(decision) else { return }
+        if case .deny = decision { cancelled = true }
     }
 
     func cancel() {
         cancelled = true
-        answer(.deny)
         active?.cancel()
     }
 
@@ -153,22 +205,14 @@ final class Model: ObservableObject {
         cancelled = false
         status = Status(label: "Connecting…")
         let route = discovery.route.rawValue
-        wire.onDisconnect = { [weak self, weak wire] in
-            DispatchQueue.main.async {
-                if self?.active === wire { self?.answer(.deny) }
-            }
-        }
         let session = Session(wire: wire, name: discovery.name, ask: { [weak self] request in
-            let prompt = Prompt()
-            DispatchQueue.main.async {
+            let prompt = Prompt(request)
+            return try prompt.wait(on: wire, present: {
                 guard let self, self.active === wire, !self.cancelled else { prompt.resolve(.deny); return }
                 self.prompt = prompt
-                self.request = request
                 NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
                 NSApp.requestUserAttention(.informationalRequest)
-            }
-            guard prompt.semaphore.wait(timeout: .now() + 180) == .success else { return .deny }
-            return prompt.answer
+            }, dismiss: { self?.dismiss(prompt) })
         }, update: { [weak self] progress in
             DispatchQueue.main.async {
                 guard let self, self.active === wire else { return }
@@ -182,24 +226,25 @@ final class Model: ObservableObject {
             ProcessInfo.processInfo.endActivity(activity)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.active === wire else { return }
-                self.answer(.deny)
-                self.active = nil
-                self.status = nil
-                switch outcome {
-                case .success(let value):
-                    let record = Record(title: value.title, peer: value.peer, sent: operation.outgoing,
-                                        benchmark: value.benchmark, route: route, bytes: value.bytes,
-                                        rate: value.rate, elapsed: value.elapsed,
-                                        destination: value.destination, resumed: value.resumed)
-                    self.history.insert(record, at: 0)
-                    self.history = Array(self.history.prefix(100))
-                    self.saveHistory()
-                    self.result = record
-                    if operation.outgoing && !value.benchmark { self.files = [] }
-                case .failure(let failure):
-                    if !self.cancelled { self.issue = failure.localizedDescription }
-                }
+                self.finish(outcome, sent: operation.outgoing, route: route)
             }
+        }
+    }
+
+    func finish(_ outcome: Result<Outcome, Error>, sent: Bool, route: String) {
+        active = nil
+        status = nil
+        switch outcome {
+        case .success(let value):
+            let record = value.record(sent: sent, route: route)
+            history.insert(record, at: 0)
+            history = Array(history.prefix(100))
+            saveHistory()
+            result = record
+            if sent && !value.benchmark { files = [] }
+        case .failure(let failure):
+            // A late cancel can interrupt confirmation after the receiver saved the files.
+            if !cancelled || failure is DeliveryUnconfirmed { issue = failure }
         }
     }
 
@@ -209,6 +254,6 @@ final class Model: ObservableObject {
     }
 
     private func saveHistory() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(history), forKey: historyKey)
+        defaults.set(try? JSONEncoder().encode(history), forKey: historyKey)
     }
 }

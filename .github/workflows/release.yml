@@ -34,7 +34,7 @@ jobs:
           git checkout --detach "$MERGED_SHA"
       - name: Test, package and verify
         id: package
-        run: Scripts/check-release.sh
+        run: Scripts/check-release.sh --release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-files
@@ -55,7 +55,17 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
+          path: release-files
+      # A failed-jobs rerun can reuse an earlier build. Read current Git
+      # history separately from the artifacts, without running repository code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          path: release-history
+          fetch-depth: 0
+          persist-credentials: false
       - name: Publish GitHub release with both files
+        working-directory: release-files
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -63,15 +73,61 @@ jobs:
           MERGED_SHA: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$TAG" =~ $stable ]]
           sha256sum -c BoltTransfer.zip.sha256
-          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
-            if [[ "$draft" == false ]]; then
-              echo "$TAG was already published."
-              exit 0
-            fi
-            test "$(gh release view "$TAG" --json targetCommitish --jq .targetCommitish)" = "$MERGED_SHA"
-          else
+          fail() { echo "::error::$TAG $*" >&2; exit 1; }
+
+          # GitHub ignores --target if the tag already exists. Match the exact
+          # ref (v1.2.3 can also match v1.2.30) and peel annotated tags.
+          target=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" |
+            jq -r --arg ref "refs/tags/$TAG" '.[] | select(.ref == $ref) | .object | "\(.type) \(.sha)"')
+          while [[ "$target" == "tag "* ]]; do
+            target=$(gh api "repos/$GH_REPO/git/tags/${target#tag }" |
+              jq -er '.object | "\(.type) \(.sha)"')
+          done
+          if [[ -n "$target" && "$target" != "commit $MERGED_SHA" ]]; then
+            fail "points to $target, expected commit $MERGED_SHA."
+          fi
+
+          # Include drafts and distinguish a missing release from a failed lookup.
+          release=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) |
+              if .draft then "draft \(.target_commitish)" else "published" end')
+          if [[ "$release" == published ]]; then
+            [[ -n "$target" ]] || fail "is published but its Git tag is missing."
+            # A rebuild can differ. Verify the published pair in isolation.
+            published=$(mktemp -d)
+            trap 'rm -rf -- "$published"' EXIT
+            gh release download "$TAG" --dir "$published" -p BoltTransfer.zip -p BoltTransfer.zip.sha256 ||
+              fail "could not download the published ZIP and checksum."
+            for asset in BoltTransfer.zip BoltTransfer.zip.sha256; do
+              [[ -s "$published/$asset" ]] || fail "asset $asset is missing or empty."
+            done
+            (cd "$published" && sha256sum BoltTransfer.zip | cmp -s - BoltTransfer.zip.sha256) ||
+              fail "has an invalid published checksum."
+            echo "$TAG was already published and verified for $MERGED_SHA."
+            exit 0
+          elif [[ -n "$release" && "$release" != "draft $MERGED_SHA" ]]; then
+            fail "does not identify a single draft targeting $MERGED_SHA."
+          fi
+
+          # Only an exact tag verified above permits a superseded retry.
+          # An untagged draft still creates a new tag when published.
+          if [[ -z "$target" ]]; then
+            history=../release-history/.git
+            [[ $(git --git-dir="$history" rev-parse --is-shallow-repository) == false ]] ||
+              fail "needs complete history to check release order."
+            containing_tags=$(git --git-dir="$history" tag --contains "$MERGED_SHA") ||
+              fail "could not inspect tags containing $MERGED_SHA."
+            while read -r tag; do
+              if [[ "$tag" =~ $stable ]]; then
+                fail "is superseded by a descendant tagged $tag. Refusing to publish."
+              fi
+            done <<< "$containing_tags"
+          fi
+
+          if [[ -z "$release" ]]; then
             gh release create "$TAG" --draft --target "$MERGED_SHA" --title "BoltTransfer $TAG" \
               --notes "Apple Silicon, macOS 14 or later. Ad-hoc signed and not notarized." --generate-notes
           fi
