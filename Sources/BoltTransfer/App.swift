@@ -30,6 +30,37 @@ struct BoltTransferApp: App {
     }
 }
 
+struct SelectionAccessibility {
+    let label: String
+    let isSelected: Bool
+    var traits: AccessibilityTraits { isSelected ? .isSelected : [] }
+
+    static func page(_ page: Page, current: Page) -> Self {
+        Self(label: "\(page.rawValue) page", isSelected: page == current)
+    }
+}
+
+struct RecipientAccessibility {
+    private let labels: [Peer.ID: String]
+    private let selectedID: Peer.ID?
+
+    init(peers: [Peer], selectedID: Peer.ID?) {
+        self.selectedID = selectedID
+        // Names can repeat. Speak the position but keep selection tied to the peer ID.
+        var labels = [Peer.ID: String]()
+        for (index, peer) in peers.enumerated() {
+            labels[peer.id] = peers.count == 1 ? "Recipient, \(peer.name)" : "Recipient \(index + 1), \(peer.name)"
+        }
+        self.labels = labels
+    }
+
+    var value: String { selectedID.flatMap { labels[$0] } ?? "No recipient selected" }
+
+    func option(for peer: Peer) -> SelectionAccessibility {
+        SelectionAccessibility(label: labels[peer.id] ?? peer.name, isSelected: selectedID == peer.id)
+    }
+}
+
 struct Workspace: View {
     @ObservedObject var model: Model
     @ObservedObject var link: Discovery
@@ -98,7 +129,8 @@ struct Workspace: View {
                 Text("BoltTransfer").font(.system(size: 17, weight: .bold))
             }.padding(.leading, 8).padding(.bottom, 24)
             ForEach(Page.allCases) { page in
-                let selected = page == model.page
+                let option = SelectionAccessibility.page(page, current: model.page)
+                let selected = option.isSelected
                 Button { model.page = page } label: {
                     HStack(spacing: 10) {
                         Image(systemName: page.symbol).font(.system(size: 16, weight: .medium))
@@ -112,6 +144,7 @@ struct Workspace: View {
                     .background(selected ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 9))
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                    .selectionAccessibility(option)
             }
             Spacer()
             Button { model.setup = true } label: {
@@ -185,9 +218,11 @@ struct Workspace: View {
     }
 
     private var recipients: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let options = RecipientAccessibility(peers: link.peers, selectedID: model.selected?.id)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(model.page == .benchmark ? "Test with" : "Send to").font(.system(size: 17, weight: .semibold))
+                    .accessibilityValue(options.value)
                 Spacer()
                 Button { link.restart() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 14, weight: .medium)) }
                     .buttonStyle(.plain).foregroundStyle(.secondary).help("Refresh devices")
@@ -221,6 +256,7 @@ struct Workspace: View {
                                         .font(.title2).foregroundStyle(model.selectedID == peer.id ? Color.blue : .secondary)
                                 }.padding(13).outlined().contentShape(Rectangle())
                             }.buttonStyle(.plain)
+                                .selectionAccessibility(options.option(for: peer))
                         }
                     }
                 }.frame(minHeight: 68, maxHeight: 145)
@@ -312,6 +348,10 @@ struct Workspace: View {
 }
 
 extension View {
+    fileprivate func selectionAccessibility(_ option: SelectionAccessibility) -> some View {
+        accessibilityLabel(option.label).accessibilityAddTraits(option.traits)
+    }
+
     func outlined() -> some View {
         overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(Color.primary.opacity(0.13)) }
     }
