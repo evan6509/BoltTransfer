@@ -67,13 +67,13 @@ final class TCPWireTimeoutTests: XCTestCase {
     }
 
     func testStalledHelloReadClosesBeforeSessionCleanup() throws {
-        try withLoopback(.init(send: 0.1, helloAndReceipt: 0.03)) { wire, _, _ in
+        try withLoopback(.init(send: 0.1, readLimit: 0.03)) { wire, _, _ in
             runSession(wire, .receive)
         }
     }
 
     func testStalledBodyClosesUnderlyingConnection() throws {
-        try withLoopback(.init(read: 0.1)) { wire, _, server in
+        try withLoopback(.init(readLimit: 0.1)) { wire, _, server in
             let server = try XCTUnwrap(server)
             let closed = expectation(description: "Peer sees connection close")
             server.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, complete, error in
@@ -94,7 +94,7 @@ final class TCPWireTimeoutTests: XCTestCase {
     }
 
     func testStalledReceiptPreventsReuseOfEstablishedConnection() throws {
-        try withLoopback(.init(send: 0.1, helloAndReceipt: 0.03)) { wire, _, _ in
+        try withLoopback(.init(send: 0.1, readLimit: 0.03)) { wire, _, _ in
             assertTimeout(wire) { try wire.expect(.receipt) }
             XCTAssertThrowsError(try wire.start())
             XCTAssertThrowsError(try wire.signal(.failure))

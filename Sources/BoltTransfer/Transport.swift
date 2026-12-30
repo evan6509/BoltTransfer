@@ -153,13 +153,13 @@ final class TCPWire: Wire, @unchecked Sendable {
     struct Timeouts {
         var start: TimeInterval = 20
         var send: TimeInterval = 120
-        var helloAndReceipt: TimeInterval = 20
-        var read: TimeInterval = 900
+        // Frame-specific read budgets apply in full unless explicitly shortened.
+        var readLimit: TimeInterval = .infinity
     }
 
+    private var timeouts = Timeouts()
     private let connection: NWConnection
     private let interface: NWInterface
-    private let timeouts: Timeouts
     private let queue = DispatchQueue(label: "BoltTransfer.network", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
@@ -178,10 +178,9 @@ final class TCPWire: Wire, @unchecked Sendable {
         greeting = try read(.hello)
     }
 
-    init(_ connection: NWConnection, interface: NWInterface, timeouts: Timeouts = Timeouts()) {
+    init(_ connection: NWConnection, interface: NWInterface) {
         self.connection = connection
         self.interface = interface
-        self.timeouts = timeouts
     }
 
     func start() throws -> String {
@@ -228,26 +227,26 @@ final class TCPWire: Wire, @unchecked Sendable {
             && path.availableInterfaces.contains(interface) && path.usesInterfaceType(interface.type)
     }
 
+    convenience init(_ connection: NWConnection, interface: NWInterface, timeouts: Timeouts) {
+        self.init(connection, interface: interface)
+        self.timeouts = timeouts
+    }
+
+    private func wait<T>(_ gate: Completion<T>, timeout: TimeInterval) throws -> T {
+        try gate.wait(timeout) {
+            // Pending I/O can still consume or emit bytes. Abandon the stream before unwinding.
+            lock.withLock { stopped = true }
+            connection.forceCancel()
+        }
+    }
+
     func check() throws {
         if lock.withLock({ stopped }) { throw BoltError("The wired connection closed.") }
     }
 
     func cancel() {
-        stop(force: false)
-    }
-
-    private func wait<T>(_ gate: Completion<T>, timeout: TimeInterval) throws -> T {
-        // Pending I/O can still consume or emit bytes. Abandon the stream before unwinding.
-        try gate.wait(timeout) { stop(force: true) }
-    }
-
-    private func stop(force: Bool) {
-        lock.withLock {
-            guard !stopped else { return }
-            stopped = true
-            if force { connection.forceCancel() }
-            else { connection.cancel() }
-        }
+        lock.withLock { stopped = true }
+        connection.cancel()
     }
 
     func send(_ frame: Frame, _ data: Data) throws {
@@ -266,7 +265,7 @@ final class TCPWire: Wire, @unchecked Sendable {
         try wait(gate, timeout: timeouts.send)
     }
 
-    private func exact(_ count: Int, timeout: TimeInterval) throws -> Data {
+    private func exact(_ count: Int, timeout: Int) throws -> Data {
         var buffer = Data()
         while buffer.count < count {
             try check()
@@ -276,7 +275,7 @@ final class TCPWire: Wire, @unchecked Sendable {
                 if let data, !data.isEmpty { gate.finish(.success(data)) }
                 else { gate.finish(.failure(error ?? BoltError("The other Mac disconnected."))) }
             }
-            let part = try wait(gate, timeout: timeout)
+            let part = try wait(gate, timeout: min(TimeInterval(timeout), timeouts.readLimit))
             if part.count == count { return part }
             buffer.append(part)
         }
@@ -289,7 +288,7 @@ final class TCPWire: Wire, @unchecked Sendable {
             greeting = nil
             return data
         }
-        let timeout = expected == .hello || expected == .receipt ? timeouts.helloAndReceipt : timeouts.read
+        let timeout = expected == .hello || expected == .receipt ? 20 : 900
         let header = [UInt8](try exact(8, timeout: timeout))
         let length = header.suffix(4).reduce(0) { ($0 << 8) | Int($1) }
         guard header.prefix(3) == [0x42, 0x54, 1], let type = Frame(rawValue: header[3]),
