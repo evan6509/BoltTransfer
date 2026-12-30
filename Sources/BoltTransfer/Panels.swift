@@ -41,10 +41,11 @@ struct ConnectionSettings: View {
 struct SessionPanel: View {
     @ObservedObject var model: Model
     @ObservedObject var link: Discovery
+    let prompt: Prompt?
 
     var body: some View {
         VStack(spacing: 17) {
-            if let prompt = model.prompt {
+            if let prompt {
                 switch prompt.request {
                 case .pair(let name, let code):
                     icon("lock.shield.fill")
@@ -57,18 +58,24 @@ struct SessionPanel: View {
                     icon("tray.and.arrow.down.fill")
                     Text("Files from \(name)").font(.title2.bold())
                     Text("\(manifest.files.count) files · \(sizeText(manifest.total))")
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(manifest.entries, id: \.path) { entry in
-                                HStack {
-                                    Label(entry.path, systemImage: entry.directory ? "folder" : "doc")
-                                        .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.leading)
-                                    Spacer()
-                                    if !entry.directory { Text(sizeText(entry.size)).foregroundStyle(.secondary) }
-                                }
+                    List(manifest.entries, id: \.path) { entry in
+                        HStack(alignment: .firstTextBaseline) {
+                            Image(systemName: entry.directory ? "folder" : "doc")
+                                .accessibilityLabel(entry.directory ? "Folder" : "File")
+                            Text(verbatim: entry.path)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                            Spacer(minLength: 0)
+                            if !entry.directory {
+                                Text(sizeText(entry.size)).foregroundStyle(.secondary).fixedSize()
                             }
-                        }.padding(10)
-                    }.frame(maxHeight: 158).outlined()
+                        }
+                    }
+                    .listStyle(.plain).scrollContentBackground(.hidden)
+                    .frame(maxHeight: 158).outlined()
+                    .accessibilityLabel("Incoming files and folders")
+                    .help("Use Page Up and Page Down to review the full paths.")
                     Text("Choose the same folder to resume. Existing files will be kept.").foregroundStyle(.secondary)
                     actions("Choose Destination…", for: prompt) { model.chooseDestination(for: prompt) }
                 case .benchmark(let name):

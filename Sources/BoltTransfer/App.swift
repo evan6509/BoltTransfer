@@ -113,7 +113,7 @@ struct Workspace: View {
             }
             if model.overlay {
                 Color.black.opacity(0.22).ignoresSafeArea()
-                SessionPanel(model: model, link: link)
+                SessionPanel(model: model, link: link, prompt: model.prompt)
             }
         }.ignoresSafeArea(.container, edges: .top)
     }
