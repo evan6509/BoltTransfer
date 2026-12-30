@@ -55,6 +55,23 @@ struct Record: Identifiable, Codable {
     var summary: String { "\(sizeText(bytes)) · \(speedText(rate)) · \(durationText(elapsed))" }
 }
 
+enum RecipientSelection: Equatable {
+    case awaitingDiscovery
+    case unselected
+    case selected(Peer.ID)
+
+    mutating func update(for peers: [Peer]) {
+        // Only the first nonempty discovery can choose a recipient. Keep its ID across outages.
+        guard self == .awaitingDiscovery, !peers.isEmpty else { return }
+        self = peers.count == 1 ? .selected(peers[0].id) : .unselected
+    }
+
+    func resolve(in peers: [Peer]) -> Peer? {
+        guard case .selected(let id) = self else { return nil }
+        return peers.first { $0.id == id }
+    }
+}
+
 private final class Prompt {
     let semaphore = DispatchSemaphore(value: 0)
     var answer: Decision = .deny
@@ -68,7 +85,7 @@ final class Model: ObservableObject {
     let discovery = Discovery()
     @Published var page = Page.send
     @Published var files = [URL]()
-    @Published var selectedID: String?
+    @Published var recipient = RecipientSelection.awaitingDiscovery
     @Published var receiving = true
     @Published var request: Request?
     @Published var status: Status?
@@ -81,7 +98,7 @@ final class Model: ObservableObject {
     private var cancelled = false
     private let historyKey = "transferHistory.v1"
     var busy: Bool { active != nil }
-    var selected: Peer? { discovery.peers.first { $0.id == selectedID } }
+    var selected: Peer? { recipient.resolve(in: discovery.peers) }
     var overlay: Bool { status != nil || request != nil || result != nil || issue != nil }
 
     init() {

@@ -78,7 +78,7 @@ struct Workspace: View {
             .disabled(model.overlay)
             .sheet(isPresented: $model.setup) { ConnectionSettings(model: model, link: link) }
             .onChange(of: link.peers) { _, peers in
-                if model.selected == nil { model.selectedID = peers.count == 1 ? peers.first?.id : nil }
+                model.recipient.update(for: peers)
             }
             if model.overlay {
                 Color.black.opacity(0.22).ignoresSafeArea()
@@ -212,13 +212,14 @@ struct Workspace: View {
                 ScrollView {
                     LazyVStack(spacing: 7) {
                         ForEach(link.peers) { peer in
-                            Button { model.selectedID = peer.id } label: {
+                            let selected = model.recipient == .selected(peer.id)
+                            Button { model.recipient = .selected(peer.id) } label: {
                                 HStack(spacing: 13) {
                                     Image(systemName: "laptopcomputer").font(.title)
                                     Text(peer.name).font(.headline)
                                     Spacer()
-                                    Image(systemName: model.selectedID == peer.id ? "checkmark.circle.fill" : "circle")
-                                        .font(.title2).foregroundStyle(model.selectedID == peer.id ? Color.blue : .secondary)
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.title2).foregroundStyle(selected ? Color.blue : .secondary)
                                 }.padding(13).outlined().contentShape(Rectangle())
                             }.buttonStyle(.plain)
                         }
