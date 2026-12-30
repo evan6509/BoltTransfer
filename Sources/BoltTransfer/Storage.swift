@@ -28,7 +28,7 @@ struct Manifest: Codable, Equatable {
         return SHA256.hash(data: try encoder.encode(self)).map { String(format: "%02x", $0) }.joined()
     }
 
-    func validate() throws {
+    func validate(check: () throws -> Void = {}) throws {
         guard !entries.isEmpty, entries.count <= Self.maxEntries else {
             throw BoltError("Select between 1 and 50,000 files and folders.")
         }
@@ -36,6 +36,7 @@ struct Manifest: Codable, Equatable {
         var directories = Set<String>()
         var bytes: Int64 = 0
         for item in entries {
+            try check()
             let parts = item.path.components(separatedBy: "/")
             guard item.path.utf8.count <= Self.maxPathBytes, parts.count <= Self.maxComponents,
                   parts.allSatisfy(Self.safeName), item.size >= 0, item.size <= Int64.max - bytes,
@@ -135,7 +136,7 @@ struct Selection {
     }
 
     // Read one name at a time so cancellation and limits can stop a wide directory before sorting.
-    private static func forEachChild(of url: URL, visit: (String) throws -> Void) throws {
+    fileprivate static func forEachChild(of url: URL, visit: (String) throws -> Void) throws {
         let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard let directory = fdopendir(fd) else {
@@ -253,11 +254,13 @@ final class Destination {
     let offsets: [String: Int64]
     private let stageLock: (handle: FileHandle, identity: FileIdentity)
     private weak var writer: FileHandle?
+    private let check: () throws -> Void
     private let directories: [(url: URL, identity: FileIdentity)]
     private var verified = [String: (version: StagedVersion, digest: Data)]()
 
-    init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil) throws {
-        try manifest.validate()
+    init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil, check: @escaping () throws -> Void = {}) throws {
+        try manifest.validate(check: check)
+        self.check = check
         self.manifest = manifest
         self.folder = folder.resolvingSymlinksInPath()
         let stage = self.folder.appendingPathComponent(".bolttransfer-" + (try manifest.transferID()) + ".partial")
@@ -266,6 +269,7 @@ final class Destination {
         self.payload = payload
         let single = manifest.roots.count == 1
         self.single = single
+        try check()
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
             .volumeAvailableCapacity.map(Int64.init)
         func requireSpace(_ needed: Int64) throws {
@@ -277,6 +281,7 @@ final class Destination {
         let existing = try Self.folderIdentity(stage) != nil
         var needed = manifest.total
         if !existing { try requireSpace(needed) }
+        try check()
         let stageLock = try Self.lockStage(stage)
         self.stageLock = stageLock
         var offsets: [String: Int64] = [:]
@@ -284,6 +289,7 @@ final class Destination {
         // puts parents before children, so check each folder before looking below it.
         if existing, try single || Self.folderIdentity(payload) != nil {
             for entry in manifest.entries {
+                try check()
                 let target = Self.location(entry, payload: payload, single: single)
                 if entry.directory {
                     _ = try Self.folderIdentity(target)
@@ -301,14 +307,17 @@ final class Destination {
             }
         }
         self.offsets = offsets
+        try check()
         try requireSpace(needed)
         var directories = [(stage, stageLock.identity)]
         if !single { directories.append((payload, try Self.ensureFolder(payload))) }
         for entry in manifest.entries where entry.directory {
+            try check()
             let target = Self.location(entry, payload: payload, single: single)
             directories.append((target, try Self.ensureFolder(target)))
         }
         self.directories = directories
+        try check()
     }
 
     // Lock the directory itself before inspecting or creating any payload.
@@ -374,12 +383,14 @@ final class Destination {
         guard try Self.folderIdentity(stage) == stageLock.identity else {
             throw BoltError("A staging folder was replaced.")
         }
+        try check()
         let (handle, info) = try openFile(Self.location(item, payload: payload, single: single), writing: true)
         let offset = try handle.seekToEnd()
         guard info.st_size == offsets[item.path, default: 0], offset == info.st_size else {
             throw BoltError("The partial file changed. Retry this transfer.")
         }
         if let allocated = Self.allocatedBytes(info), allocated < item.size {
+            try check()
             // F_PEOFPOSMODE appends to the physical allocation. Logical EOF stays the checkpoint.
             var allocation = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE,
                                       fst_offset: 0, fst_length: item.size - allocated, fst_bytesalloc: 0)
@@ -392,10 +403,13 @@ final class Destination {
     }
 
     func verify(_ file: FileHandle, item: Entry, expected: Data, digest: (FileHandle, Entry) throws -> Data) throws {
+        try check()
         try file.synchronize()
+        try check()
         let version = try StagedVersion(file, item: item)
         try file.seek(toOffset: 0)
         let actual = try digest(file, item)
+        try check()
         let target = Self.location(item, payload: payload, single: single)
         guard try StagedVersion(file, item: item) == version, version.identity.matchesRegularFile(target) else {
             throw BoltError("A staged file changed during verification.")
@@ -423,7 +437,9 @@ final class Destination {
         let files = manifest.files
         // Finish any slow fallback reads before the final tree and version
         // checks. Never hold open more than one payload file at a time.
-        for item in files where verified[item.path]?.version.generation == nil {
+        for item in files {
+            try check()
+            guard verified[item.path]?.version.generation == nil else { continue }
             let file = try reopenVerified(item)
             defer { try? file.close() }
             guard try rehash(file, item) == verified[item.path]?.digest else {
@@ -431,20 +447,33 @@ final class Destination {
             }
         }
         for directory in directories {
+            try check()
             guard try Self.folderIdentity(directory.url) == directory.identity else {
                 throw BoltError("A staging folder was replaced.")
             }
         }
-        if !single || manifest.entries[0].directory {
-            let actual = try FileManager.default.subpathsOfDirectory(atPath: payload.path)
-            let expected = manifest.entries.dropFirst(single ? 1 : 0).map {
-                $0.path.split(separator: "/").dropFirst(single ? 1 : 0).joined(separator: "/")
-            }
-            guard actual.count == expected.count, Set(actual) == Set(expected) else {
-                throw BoltError("Unexpected files were found in the staging folder.")
+        // Enumerate only known payload directories, one child at a time. The
+        // staging wrapper itself is never part of the published tree.
+        let unexpected = BoltError("Unexpected files were found in the staging folder.")
+        var expected = Set<String>()
+        for item in manifest.entries.dropFirst(single ? 1 : 0) {
+            try check()
+            let path = Self.location(item, payload: payload, single: single).path
+            guard expected.insert(path).inserted else { throw unexpected }
+        }
+        for directory in directories.dropFirst() {
+            try check()
+            let prefix = directory.url.path + "/"
+            try Selection.forEachChild(of: directory.url) { name in
+                try check()
+                guard expected.remove(prefix + name) != nil else { throw unexpected }
             }
         }
-        for item in files { try reopenVerified(item).close() }
+        guard expected.isEmpty else { throw unexpected }
+        for item in files {
+            try check()
+            try reopenVerified(item).close()
+        }
     }
 
     private static func collisionName(_ name: String, isDirectory: Bool, index: Int) -> String {
@@ -468,12 +497,15 @@ final class Destination {
         let name = single ? manifest.entries[0].path : "BoltTransfer Files"
         let isDirectory = !single || manifest.entries[0].directory
         for index in 1...10000 {
+            try check()
             let filename = index == 1 ? name : Self.collisionName(name, isDirectory: isDirectory, index: index)
             let url = folder.appendingPathComponent(filename)
             // Skip known collisions cheaply. RENAME_EXCL still decides races.
             var info = stat()
             if lstat(url.path, &info) == 0 { continue }
             try validatePayload(rehash: rehash)
+            // A successful exclusive rename commits the transfer, even if cancellation follows.
+            try check()
             if renamex_np(payload.path, url.path, UInt32(RENAME_EXCL)) == 0 {
                 _ = rmdir(stage.path)
                 return url

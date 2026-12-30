@@ -130,14 +130,15 @@ final class Session {
             }
             update(Status(label: "Waiting for file list…"))
             let offer: Offer = try wire.get(.offer)
-            try offer.manifest.validate()
+            try offer.manifest.validate(check: wire.check)
             guard try offer.id == offer.manifest.transferID() else { throw BoltError("File list mismatch.") }
+            try wire.check()
             guard case .save(let folder) = try ask(.receive(name: peer, manifest: offer.manifest)) else {
                 throw BoltError("Transfer declined.")
             }
             try wire.check()
             update(Status(label: "Checking destination…"))
-            let destination = try Destination(offer.manifest, in: folder)
+            let destination = try Destination(offer.manifest, in: folder, check: wire.check)
             try wire.signal(.accept)
             return try transfer(offer.manifest, selection: nil, destination: destination)
         } catch {
