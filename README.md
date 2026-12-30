@@ -54,7 +54,9 @@ The initial version is `v0.1.0`. Each new merge increments the highest stable ta
 
 ## Measure on two Macs
 
-**Link Test** sends 1 GiB in the chosen direction over a single encrypted stream, without disk I/O. Repeat from the other Mac. Transfer history shows the payload rate and elapsed transfer time including final verification, excluding discovery and approval. Rates use decimal MB/s and GB/s. For resumed transfers the payload rate counts only newly sent bytes.
+**Link Test** sends 1 GiB in the chosen direction over a single encrypted stream, without disk I/O. Repeat from the other Mac. Transfer history shows the payload rate and elapsed transfer time including final verification, excluding discovery and approval. Rates use decimal MB/s and GB/s.
+
+For resumed transfers the payload rate counts only newly sent bytes. The receiver times the wait for the first new block. Version 1 does not signal when the sender finishes hashing the saved prefix, so that wait can include hashing time and lower the receiver’s reported rate.
 
 For a raw baseline with `iperf3` installed on each Mac, run `Scripts/benchmark.sh server` on one and `Scripts/benchmark.sh client <bridge-IPv4>` on the other using the server’s printed address. This optional diagnostic requires a Thunderbolt IPv4 address and an English network port label. Stop the server with Control-C. The script checks the route and compares one and four TCP streams in both directions. The app itself requires no IP entry.
 
