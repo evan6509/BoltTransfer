@@ -146,7 +146,7 @@ struct Selection {
 
     func source(_ item: Entry) throws -> FileHandle {
         guard let source = sources[item.path] else { throw BoltError("Missing source file.") }
-        let handle = try openFile(source.url.path, writing: false).handle
+        let handle = try openFile(source.url.path, access: .read).handle
         try verifySource(handle, item)
         return handle
     }
@@ -186,14 +186,27 @@ private func forEachChild(in fd: Int32, visit: (String) throws -> Void) throws {
     }
 }
 
-private func openFile(_ path: String, in directory: Int32 = AT_FDCWD, writing: Bool) throws -> (handle: FileHandle, info: stat) {
+private enum FileAccess { case read, resume, create }
+private let partialChanged = BoltError("The partial file changed. Retry this transfer.")
+
+private func openFile(_ path: String, in directory: Int32 = AT_FDCWD, access: FileAccess) throws -> (handle: FileHandle, info: stat) {
     let noFollow = directory == AT_FDCWD ? O_NOFOLLOW : O_NOFOLLOW_ANY
-    let flags = (writing ? O_RDWR | O_CREAT : O_RDONLY) | noFollow | O_CLOEXEC | O_NONBLOCK
+    var flags = noFollow | O_CLOEXEC | O_NONBLOCK
+    switch access {
+    case .read: flags |= O_RDONLY
+    case .resume: flags |= O_RDWR
+    case .create: flags |= O_RDWR | O_CREAT | O_EXCL
+    }
     let fd = Darwin.openat(directory, path, flags, 0o600)
-    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    guard fd >= 0 else {
+        if (access == .resume && errno == ENOENT) || (access == .create && errno == EEXIST) {
+            throw partialChanged
+        }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-          !writing || (info.st_nlink == 1 && info.st_uid == geteuid()) else {
+          access == .read || (info.st_nlink == 1 && info.st_uid == geteuid()) else {
         Darwin.close(fd)
         throw BoltError("A transfer file is unsafe to open.")
     }
@@ -218,6 +231,7 @@ private struct FileIdentity: Equatable {
 
 private struct StagedVersion: Equatable {
     let identity: FileIdentity
+    let size: Int64
     let modified: Int
     let modifiedNanos: Int
     let changed: Int
@@ -230,7 +244,12 @@ private struct StagedVersion: Equatable {
               info.st_uid == geteuid(), info.st_nlink == 1, info.st_size == item.size else {
             throw BoltError("An unsafe or incomplete staged file was found.")
         }
+        self.init(file, info: info)
+    }
+
+    init(_ file: FileHandle, info: stat) {
         identity = FileIdentity(info)
+        size = info.st_size
         modified = info.st_mtimespec.tv_sec
         modifiedNanos = info.st_mtimespec.tv_nsec
         changed = info.st_ctimespec.tv_sec
@@ -259,6 +278,7 @@ final class Destination {
     let payload: URL
     let single: Bool
     let offsets: [String: Int64]
+    private let checkpoints: [String: StagedVersion]
     private let folderHandle: FileHandle
     private let resolvedFolderPath: String
     private let stageLock: (handle: FileHandle, identity: FileIdentity)
@@ -303,7 +323,7 @@ final class Destination {
         let stageLock = try Self.lockStage(stageName, in: folderFD)
         let stageFD = stageLock.handle.fileDescriptor
         self.stageLock = stageLock
-        var offsets: [String: Int64] = [:]
+        var checkpoints = [String: StagedVersion]()
         // Inspect existing partials without creating anything. Manifest validation
         // puts parents before children, so check each folder before looking below it.
         if existing, try single || Self.folderIdentity(Self.payloadName, in: stageFD) != nil {
@@ -318,14 +338,20 @@ final class Destination {
                 if fstatat(stageFD, target, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 {
                     guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
                           info.st_size <= entry.size else { throw BoltError("An unsafe partial file was found.") }
-                    offsets[entry.path] = info.st_size
+                    // Read the write generation from the inspected inode and close
+                    // the descriptor before inspecting the next checkpoint.
+                    let (file, opened) = try openFile(target, in: stageFD, access: .read)
+                    defer { try? file.close() }
+                    guard FileIdentity(opened) == FileIdentity(info) else { throw partialChanged }
+                    checkpoints[entry.path] = StagedVersion(file, info: info)
                     needed -= min(entry.size, Self.allocatedBytes(info) ?? info.st_size)
                 } else if errno != ENOENT {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             }
         }
-        self.offsets = offsets
+        self.checkpoints = checkpoints
+        self.offsets = checkpoints.mapValues(\.size)
         try check()
         try requireSpace(needed)
         try checkStage()
@@ -446,13 +472,16 @@ final class Destination {
         try checkStage()
         try check()
         let path = Self.location(item, single: single)
+        // An inspected zero-byte checkpoint is distinct from a missing file.
+        let checkpoint = checkpoints[item.path]
         let (handle, info) = try withParent(of: path) { parent, name in
-            try openFile(name, in: parent, writing: true)
+            try openFile(name, in: parent, access: checkpoint == nil ? .create : .resume)
         }
         let offset = try handle.seekToEnd()
-        guard info.st_size == offsets[item.path, default: 0], offset == info.st_size,
+        guard offset == (checkpoint?.size ?? 0), offset == info.st_size,
+              checkpoint == nil || StagedVersion(handle, info: info) == checkpoint,
               FileIdentity(info).matchesRegularFile(path, in: stageLock.handle.fileDescriptor) else {
-            throw BoltError("The partial file changed. Retry this transfer.")
+            throw partialChanged
         }
         if let allocated = Self.allocatedBytes(info), allocated < item.size {
             try check()
@@ -494,7 +523,7 @@ final class Destination {
         guard let proof = verified[item.path], proof.version.identity.matchesRegularFile(target, in: stageFD) else {
             throw BoltError("A verified file is missing or was replaced.")
         }
-        let file = try openFile(target, in: stageFD, writing: false).handle
+        let file = try openFile(target, in: stageFD, access: .read).handle
         guard try StagedVersion(file, item: item) == proof.version else {
             throw BoltError("A staged file changed after verification.")
         }
