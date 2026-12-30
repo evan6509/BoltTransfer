@@ -30,6 +30,37 @@ struct BoltTransferApp: App {
     }
 }
 
+struct SelectionOption<Item: Identifiable>: Identifiable {
+    let item: Item
+    let accessibilityLabel: String
+    let isSelected: Bool
+    var id: Item.ID { item.id }
+    var accessibilityTraits: AccessibilityTraits { isSelected ? .isSelected : [] }
+}
+
+extension Page {
+    var sidebarOptions: [SelectionOption<Page>] {
+        Page.allCases.map { page in
+            SelectionOption(item: page, accessibilityLabel: "\(page.rawValue) page", isSelected: page == self)
+        }
+    }
+}
+
+struct RecipientOptions {
+    let rows: [SelectionOption<Peer>]
+    var accessibilityValue: String {
+        rows.first(where: \.isSelected)?.accessibilityLabel ?? "No recipient selected"
+    }
+
+    init(peers: [Peer], selection: RecipientSelection) {
+        rows = peers.enumerated().map { index, peer in
+            // Names can repeat. Speak the position but keep identity and selection tied to the peer ID.
+            let label = peers.count == 1 ? "Recipient, \(peer.name)" : "Recipient \(index + 1), \(peer.name)"
+            return SelectionOption(item: peer, accessibilityLabel: label, isSelected: selection == .selected(peer.id))
+        }
+    }
+}
+
 struct Workspace: View {
     @ObservedObject var model: Model
     @ObservedObject var link: Discovery
@@ -97,8 +128,9 @@ struct Workspace: View {
                     .shadow(color: .blue.opacity(0.18), radius: 4, y: 2)
                 Text("BoltTransfer").font(.system(size: 17, weight: .bold))
             }.padding(.leading, 8).padding(.bottom, 24)
-            ForEach(Page.allCases) { page in
-                let selected = page == model.page
+            ForEach(model.page.sidebarOptions) { option in
+                let page = option.item
+                let selected = option.isSelected
                 Button { model.page = page } label: {
                     HStack(spacing: 10) {
                         Image(systemName: page.symbol).font(.system(size: 16, weight: .medium))
@@ -112,6 +144,8 @@ struct Workspace: View {
                     .background(selected ? Color.blue : .clear, in: RoundedRectangle(cornerRadius: 9))
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                    .accessibilityLabel(option.accessibilityLabel)
+                    .accessibilityAddTraits(option.accessibilityTraits)
             }
             Spacer()
             Button { model.setup = true } label: {
@@ -185,14 +219,16 @@ struct Workspace: View {
     }
 
     private var recipients: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let options = RecipientOptions(peers: link.peers, selection: model.recipient)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(model.page == .benchmark ? "Test with" : "Send to").font(.system(size: 17, weight: .semibold))
+                    .accessibilityValue(options.accessibilityValue)
                 Spacer()
                 Button { link.restart() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 14, weight: .medium)) }
                     .buttonStyle(.plain).foregroundStyle(.secondary).help("Refresh devices")
             }
-            if link.peers.isEmpty {
+            if options.rows.isEmpty {
                 HStack(spacing: 16) {
                     Image(systemName: link.route == .thunderbolt ? "bolt.horizontal.circle" : "cable.connector")
                         .font(.system(size: 28, weight: .regular)).foregroundStyle(.secondary)
@@ -211,8 +247,9 @@ struct Workspace: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 7) {
-                        ForEach(link.peers) { peer in
-                            let selected = model.recipient == .selected(peer.id)
+                        ForEach(options.rows) { option in
+                            let peer = option.item
+                            let selected = option.isSelected
                             Button { model.recipient = .selected(peer.id) } label: {
                                 HStack(spacing: 13) {
                                     Image(systemName: "laptopcomputer").font(.title)
@@ -222,6 +259,8 @@ struct Workspace: View {
                                         .font(.title2).foregroundStyle(selected ? Color.blue : .secondary)
                                 }.padding(13).outlined().contentShape(Rectangle())
                             }.buttonStyle(.plain)
+                                .accessibilityLabel(option.accessibilityLabel)
+                                .accessibilityAddTraits(option.accessibilityTraits)
                         }
                     }
                 }.frame(minHeight: 68, maxHeight: 145)
