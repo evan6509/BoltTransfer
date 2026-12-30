@@ -140,26 +140,34 @@ struct Destination {
     let single: Bool
     let offsets: [String: Int64]
 
-    init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil) throws {
+    init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil, check: @escaping () throws -> Void = {}) throws {
         try manifest.validate()
         self.manifest = manifest
         self.folder = folder.resolvingSymlinksInPath()
         let stage = self.folder.appendingPathComponent(".bolttransfer-" + (try manifest.transferID()) + ".partial")
+        // Reject a fresh transfer before any receiver needs to create the stage.
+        var capacity = capacity
+        if try !Self.stagingFolderExists(stage) {
+            capacity = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+                .volumeAvailableCapacity.map(Int64.init)
+            try Self.requireSpace(manifest.total, available: capacity)
+        }
+        try check()
         self.stage = stage
         let payload = stage.appendingPathComponent("contents")
         self.payload = payload
         let single = manifest.roots.count == 1
         self.single = single
+        // A checkpoint may have appeared since the first space check. Inspect
+        // parents before children without creating any missing directories.
+        let inspect = try Self.stagingFolderExists(stage) && (single || Self.stagingFolderExists(payload))
         var offsets: [String: Int64] = [:]
-        // Inspect existing partials without creating anything. Manifest validation
-        // puts parents before children, so check each folder before looking below it.
-        if try Self.stagingFolderExists(stage), try single || Self.stagingFolderExists(payload) {
-            for entry in manifest.entries {
-                let target = Self.location(entry, payload: payload, single: single)
-                if entry.directory {
-                    _ = try Self.stagingFolderExists(target)
-                    continue
-                }
+        for entry in manifest.entries {
+            let target = Self.location(entry, payload: payload, single: single)
+            guard inspect else { break }
+            if entry.directory {
+                _ = try Self.stagingFolderExists(target)
+            } else {
                 var info = stat()
                 if lstat(target.path, &info) == 0 {
                     guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
@@ -174,12 +182,15 @@ struct Destination {
         let needed = manifest.total - offsets.values.reduce(0, +)
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
             .volumeAvailableCapacity.map(Int64.init)
-        guard let available, available >= needed else {
-            throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
-        }
+        try Self.requireSpace(needed, available: available)
+        try check()
         try Self.ensureFolder(stage)
-        if !single { try Self.ensureFolder(payload) }
+        if !single {
+            try check()
+            try Self.ensureFolder(payload)
+        }
         for entry in manifest.entries where entry.directory {
+            try check()
             try Self.ensureFolder(Self.location(entry, payload: payload, single: single))
         }
     }
@@ -187,6 +198,12 @@ struct Destination {
     private static func location(_ item: Entry, payload: URL, single: Bool) -> URL {
         let relative = item.path.split(separator: "/").dropFirst(single ? 1 : 0).joined(separator: "/")
         return relative.isEmpty ? payload : payload.appendingPathComponent(relative)
+    }
+
+    private static func requireSpace(_ needed: Int64, available: Int64?) throws {
+        guard let available, available >= needed else {
+            throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
+        }
     }
 
     private static func stagingFolderExists(_ url: URL) throws -> Bool {
