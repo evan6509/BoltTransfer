@@ -123,9 +123,7 @@ final class Session {
                 update(Status(label: "Preparing files…"))
                 let selection = try Selection.scan(urls, check: wire.check)
                 let manifest = selection.manifest
-                try wire.put(.offer, Offer(id: try manifest.transferID(), manifest: manifest))
-                update(Status(label: "Waiting for approval…", total: manifest.total, detail: manifest.title))
-                try wire.expect(.accept)
+                try sendOffer(manifest)
                 return try transfer(manifest, selection: selection, destination: nil)
             }
             update(Status(label: "Waiting for file list…"))
@@ -151,15 +149,40 @@ final class Session {
         }
     }
 
+    // The receiver needs no more input after a directory-only offer or the last digest.
+    // Even a failed send completion can't rule out delivery of that frame.
+    private func exchange(canPublish: Bool, _ operation: () throws -> Void) throws {
+        do { try operation() }
+        catch {
+            guard canPublish, !(error is PeerFailure) else { throw error }
+            throw DeliveryUnconfirmed()
+        }
+    }
+
+    private func sendOffer(_ manifest: Manifest) throws {
+        // Encoding and the local control-frame limit can fail before any bytes are submitted.
+        let data = try JSONEncoder().encode(Offer(id: manifest.transferID(), manifest: manifest))
+        guard data.count <= TCPWire.controlLimit else {
+            throw BoltError("Too many items in this transfer. Try a smaller selection.")
+        }
+        try wire.check()
+        try exchange(canPublish: manifest.entries.allSatisfy(\.directory)) {
+            try wire.send(.offer, data)
+            update(Status(label: "Waiting for approval…", total: manifest.total, detail: manifest.title))
+            try wire.expect(.accept)
+        }
+    }
+
     private func transfer(_ manifest: Manifest, selection: Selection?, destination: Destination?) throws -> Outcome {
         start = now
         var completed: Int64 = 0
         let total = manifest.total
         update(Status(label: "Starting transfer…", total: total))
-        for item in manifest.files {
+        let files = manifest.files
+        for (index, item) in files.enumerated() {
             try wire.check()
             if let selection {
-                try sendFile(item, selection: selection, completed: completed, total: total)
+                try sendFile(item, selection: selection, completed: completed, total: total, isLast: index == files.count - 1)
             } else if let destination {
                 try receiveFile(item, destination: destination, completed: completed, total: total)
             }
@@ -179,13 +202,10 @@ final class Session {
                 receiptWarning = .missing
             }
         } else {
-            do {
+            try exchange(canPublish: true) {
                 try wire.check()
                 // Publication can require rehashing every file on volumes without write generations.
                 try wire.expect(.done, afterHashing: total)
-            } catch {
-                if error is PeerFailure { throw error }
-                throw DeliveryUnconfirmed()
             }
             do { try wire.signal(.receipt) }
             catch { receiptWarning = .sendFailed }
@@ -196,7 +216,7 @@ final class Session {
                        receiptWarning: receiptWarning)
     }
 
-    private func sendFile(_ item: Entry, selection: Selection, completed: Int64, total: Int64) throws {
+    private func sendFile(_ item: Entry, selection: Selection, completed: Int64, total: Int64, isLast: Bool) throws {
         let file = try selection.source(item)
         defer { try? file.close() }
         let offset: Int64 = try wire.get(.offset)
@@ -220,9 +240,12 @@ final class Session {
         }
         activeTime += now - began
         try selection.verifySource(file, item)
-        try wire.send(.digest, Data(hash.finalize()))
-        update(Status(label: "Verifying on \(peer)…", completed: completed + item.size, total: total, detail: item.path))
-        try wire.expect(.verified, afterHashing: item.size)
+        try wire.check()
+        try exchange(canPublish: isLast) {
+            try wire.send(.digest, Data(hash.finalize()))
+            update(Status(label: "Verifying on \(peer)…", completed: completed + item.size, total: total, detail: item.path))
+            try wire.expect(.verified, afterHashing: item.size)
+        }
     }
 
     private func receiveFile(_ item: Entry, destination: Destination, completed: Int64, total: Int64) throws {
