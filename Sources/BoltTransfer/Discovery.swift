@@ -66,16 +66,15 @@ enum Hardware {
         }
     }
 
-    static var localName: String {
-        let name = SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac"
-        return Manifest.safeName(name) ? name : "Mac"
+    static var computerName: String? {
+        SCDynamicStoreCopyComputerName(nil, nil) as String?
     }
 }
 
 // All NWBrowser, listener and monitor callbacks are delivered on main.
 final class Discovery: ObservableObject {
     static let service = "_bolttransfer._tcp"
-    let name = Hardware.localName
+    let name: String
     let id = UUID().uuidString
     @Published var route = Route.thunderbolt {
         didSet { restart() }
@@ -95,6 +94,22 @@ final class Discovery: ObservableObject {
     private var listener: NWListener?
     private var timer: Timer?
     private var pending: [UUID: TCPWire] = [:]
+
+    init(computerName: String? = Hardware.computerName) {
+        guard var candidate = computerName, Manifest.safeName(candidate) else {
+            name = "Mac"
+            return
+        }
+        // NWTXTRecord drops the entire "name=" entry above 249 value bytes.
+        // Shorten once for Bonjour, the local display and both hello messages.
+        while candidate.utf8.count > 249 { candidate.removeLast() }
+        let usable = Manifest.safeName(candidate) && !candidate.allSatisfy(\.isWhitespace)
+        name = usable ? candidate : "Mac"
+    }
+
+    var txtRecord: NWTXTRecord {
+        NWTXTRecord(["v": "1", "id": id, "name": name, "mode": "tcp-tls-1"])
+    }
 
     func start() {
         guard timer == nil else { return }
@@ -122,9 +137,8 @@ final class Discovery: ObservableObject {
             let parameters = SecureLink.parameters(interface: interface, identity: try SecureLink.identity())
             let listener = try NWListener(using: parameters)
             self.listener = listener
-            let record = NWTXTRecord(["v": "1", "id": id, "name": name, "mode": "tcp-tls-1"])
             listener.service = NWListener.Service(name: "Bolt-" + String(id.prefix(12)), type: Self.service,
-                                                  domain: nil, txtRecord: record)
+                                                  domain: nil, txtRecord: txtRecord)
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, self.listener === listener else { return }
                 switch state {
