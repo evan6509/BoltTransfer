@@ -12,6 +12,8 @@ struct Entry: Codable, Equatable {
 struct Manifest: Codable, Equatable {
     let entries: [Entry]
     static let maxEntries = 50_000
+    static let maxComponents = 64
+    static let maxPathBytes = 900
     var roots: [Entry] { entries.filter { !$0.path.contains("/") } }
     var files: [Entry] { entries.filter { !$0.directory } }
     var total: Int64 { entries.reduce(0) { $0 + $1.size } }
@@ -34,7 +36,7 @@ struct Manifest: Codable, Equatable {
         var bytes: Int64 = 0
         for item in entries {
             let parts = item.path.components(separatedBy: "/")
-            guard item.path.utf8.count <= 900, parts.count <= 64,
+            guard item.path.utf8.count <= Self.maxPathBytes, parts.count <= Self.maxComponents,
                   parts.allSatisfy(Self.safeName), item.size >= 0, item.size <= Int64.max - bytes,
                   !item.directory || item.size == 0, item.modified.isFinite else {
                 throw BoltError("The selection includes an unsafe path or invalid file size.")
@@ -62,17 +64,22 @@ struct Selection {
     let manifest: Manifest
     let urls: [String: URL]
 
-    static func scan(_ roots: [URL], check: () throws -> Void = {}) throws -> Selection {
+    static func scan(_ roots: [URL], maxEntries: Int = Manifest.maxEntries,
+                     check: () throws -> Void = {}) throws -> Selection {
+        try check()
+        let tooLarge = BoltError("The selection is too large or deeply nested.")
+        let limit = min(maxEntries, Manifest.maxEntries)
+        guard roots.count <= limit else { throw tooLarge }
+        // Reserve entries on discovery, including roots and siblings still waiting to be visited.
+        var remaining = limit - roots.count
         var entries = [Entry]()
         var urls = [String: URL]()
-        func add(_ url: URL, path: String) throws {
+        func add(_ url: URL, path: String, depth: Int) throws {
             try check()
             guard Manifest.safeName(url.lastPathComponent) else {
                 throw BoltError("This item has an unsupported name.")
             }
-            guard entries.count < Manifest.maxEntries, path.utf8.count <= 900 else {
-                throw BoltError("The selection is too large or deeply nested.")
-            }
+            guard path.utf8.count <= Manifest.maxPathBytes else { throw tooLarge }
             var info = stat()
             guard lstat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             let kind = info.st_mode & S_IFMT
@@ -83,20 +90,53 @@ struct Selection {
             entries.append(Entry(path: path, size: directory ? 0 : info.st_size, directory: directory,
                                  modified: modification(info)))
             if directory {
-                let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
-                for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                    try add(child, path: path + "/" + child.lastPathComponent)
+                var names = [String]()
+                try forEachChild(of: url) { name in
+                    try check()
+                    guard depth < Manifest.maxComponents, remaining > 0 else { throw tooLarge }
+                    remaining -= 1
+                    names.append(name)
+                }
+                names.sort()
+                for name in names {
+                    try add(url.appendingPathComponent(name, isDirectory: false),
+                            path: path + "/" + name, depth: depth + 1)
                 }
             } else {
                 urls[path] = url
             }
         }
         for url in roots.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            try add(url, path: url.lastPathComponent)
+            try add(url, path: url.lastPathComponent, depth: 1)
         }
         let manifest = Manifest(entries: entries)
         try manifest.validate()
         return Selection(manifest: manifest, urls: urls)
+    }
+
+    // Read one name at a time so cancellation and limits can stop a wide directory before sorting.
+    private static func forEachChild(of url: URL, visit: (String) throws -> Void) throws {
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard let directory = fdopendir(fd) else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            Darwin.close(fd)
+            throw error
+        }
+        defer { closedir(directory) }
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                if errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                return
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(bytes: $0.prefix(length), encoding: .utf8)
+            }
+            guard let name else { throw BoltError("This item has an unsupported name.") }
+            if name != "." && name != ".." { try visit(name) }
+        }
     }
 
     static func modification(_ info: stat) -> Double {
