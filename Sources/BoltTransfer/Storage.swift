@@ -231,7 +231,10 @@ private struct FileIdentity: Equatable {
 
 private struct StagedVersion: Equatable {
     let identity: FileIdentity
-    let size: Int64
+    let mode: mode_t
+    let owner: uid_t
+    let links: nlink_t
+    let size: off_t
     let modified: Int
     let modifiedNanos: Int
     let changed: Int
@@ -244,28 +247,48 @@ private struct StagedVersion: Equatable {
               info.st_uid == geteuid(), info.st_nlink == 1, info.st_size == item.size else {
             throw BoltError("An unsafe or incomplete staged file was found.")
         }
-        self.init(file, info: info)
+        self.init(fd: file.fileDescriptor, info: info)
     }
 
-    init(_ file: FileHandle, info: stat) {
+    init(fd: Int32, info: stat) {
+        self.init(info, generation: Self.writeGeneration(fd))
+    }
+
+    private init(_ info: stat, generation: UInt32?) {
         identity = FileIdentity(info)
+        mode = info.st_mode
+        owner = info.st_uid
+        links = info.st_nlink
         size = info.st_size
         modified = info.st_mtimespec.tv_sec
         modifiedNanos = info.st_mtimespec.tv_nsec
         changed = info.st_ctimespec.tv_sec
         changedNanos = info.st_ctimespec.tv_nsec
-        generation = Self.writeGeneration(file.fileDescriptor)
+        self.generation = generation
+    }
+
+    func matches(_ path: String, in directory: Int32) -> Bool {
+        var info = stat()
+        guard fstatat(directory, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 else { return false }
+        return Self(info, generation: Self.writeGeneration(directory, path: path)) == self
     }
 
     // Unlike st_gen, this counts data changes. A missing or zero value (e.g.
     // a mapped file) cannot establish that the verified bytes are unchanged.
-    private static func writeGeneration(_ fd: Int32) -> UInt32? {
+    private static func writeGeneration(_ fd: Int32, path: String? = nil) -> UInt32? {
         var attrs = attrlist()
         attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attrs.commonattr = ATTR_CMN_RETURNED_ATTRS | UInt32(ATTR_CMN_GEN_COUNT)
         var result = (length: UInt32(0), returned: attribute_set_t(), generation: UInt32(0))
-        guard fgetattrlist(fd, &attrs, &result, MemoryLayout.size(ofValue: result), UInt32(FSOPT_ATTR_CMN_EXTENDED)) == 0,
-              result.returned.commonattr & UInt32(ATTR_CMN_GEN_COUNT) != 0, result.generation != 0 else { return nil }
+        let size = MemoryLayout.size(ofValue: result)
+        let status: Int32
+        if let path {
+            status = getattrlistat(fd, path, &attrs, &result, size, UInt(FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW_ANY))
+        } else {
+            status = fgetattrlist(fd, &attrs, &result, size, UInt32(FSOPT_ATTR_CMN_EXTENDED))
+        }
+        guard status == 0, result.returned.commonattr & UInt32(ATTR_CMN_GEN_COUNT) != 0,
+              result.generation != 0 else { return nil }
         return result.generation
     }
 }
@@ -348,7 +371,7 @@ final class Destination {
                     let (file, opened) = try openFile(target, in: stageFD, access: .read)
                     defer { try? file.close() }
                     guard FileIdentity(opened) == FileIdentity(info) else { throw partialChanged }
-                    checkpoints[entry.path] = StagedVersion(file, info: info)
+                    checkpoints[entry.path] = StagedVersion(fd: file.fileDescriptor, info: info)
                     needed -= min(entry.size, Self.allocatedBytes(info) ?? info.st_size)
                 } else if errno != ENOENT {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -443,7 +466,7 @@ final class Destination {
 
     // Pin the checked parent until the operation finishes. O_NOFOLLOW_ANY rejects
     // links anywhere between the locked stage and that parent in the open itself.
-    private func openDirectory(_ path: String) throws -> Int32 {
+    private func openDirectory(_ path: String) throws -> (fd: Int32, info: stat) {
         guard let identity = directories[path] else { throw BoltError("A staging folder is missing.") }
         let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
         let fd = Darwin.openat(stageLock.handle.fileDescriptor, path, flags)
@@ -453,7 +476,7 @@ final class Destination {
             Darwin.close(fd)
             throw BoltError("A staging folder was replaced.")
         }
-        return fd
+        return (fd, info)
     }
 
     private func withParent<T>(of path: String, _ body: (Int32, String) throws -> T) throws -> T {
@@ -462,7 +485,7 @@ final class Destination {
         guard let slash = scalars.lastIndex(of: "/") else {
             return try body(stageLock.handle.fileDescriptor, path)
         }
-        let fd = try openDirectory(String(scalars[..<slash]))
+        let fd = try openDirectory(String(scalars[..<slash])).fd
         defer { Darwin.close(fd) }
         return try body(fd, String(scalars[scalars.index(after: slash)...]))
     }
@@ -484,7 +507,7 @@ final class Destination {
         }
         let offset = try handle.seekToEnd()
         guard offset == (checkpoint?.size ?? 0), offset == info.st_size,
-              checkpoint == nil || StagedVersion(handle, info: info) == checkpoint,
+              checkpoint == nil || StagedVersion(fd: handle.fileDescriptor, info: info) == checkpoint,
               FileIdentity(info).matchesRegularFile(path, in: stageLock.handle.fileDescriptor) else {
             throw partialChanged
         }
@@ -535,11 +558,16 @@ final class Destination {
         return file
     }
 
-    private func validatePayload(rehash: (FileHandle, Entry) throws -> Data) throws {
-        let files = manifest.files
+    private struct CheckedTree {
+        let files: [Entry]
+        var folders = [(path: String, version: StagedVersion)]()
+    }
+
+    private func validatePayload(rehash: (FileHandle, Entry) throws -> Data) throws -> CheckedTree {
+        var tree = CheckedTree(files: manifest.files)
         // Finish any slow fallback reads before the final tree and version
         // checks. Never hold open more than one payload file at a time.
-        for item in files {
+        for item in tree.files {
             try check()
             guard verified[item.path]?.version.generation == nil else { continue }
             let file = try reopenVerified(item)
@@ -558,19 +586,47 @@ final class Destination {
             try check()
             guard expected.insert(Self.location(item, single: single)).inserted else { throw unexpected }
         }
-        for path in directories.keys {
+        func enumerate(_ path: String) throws {
             try check()
-            let fd = try openDirectory(path)
+            let (fd, info) = try openDirectory(path)
+            tree.folders.append((path, StagedVersion(fd: fd, info: info)))
             do { try check() } catch { Darwin.close(fd); throw error }
             try forEachChild(in: fd) { name in
                 try check()
                 guard expected.remove(path + "/" + name) != nil else { throw unexpected }
             }
         }
+        // Check the payload root first so it will be revisited last.
+        if !single || manifest.entries[0].directory { try enumerate(Self.payloadName) }
+        for path in directories.keys where path != Self.payloadName { try enumerate(path) }
         guard expected.isEmpty else { throw unexpected }
-        for item in files {
+        for item in tree.files {
             try check()
             try reopenVerified(item).close()
+        }
+        return tree
+    }
+
+    private func recheckVersions(_ tree: CheckedTree) throws {
+        // Revisit the earliest files and listings last, even when the manifest
+        // groups them separately. Rename cannot snapshot a whole tree, so a
+        // local writer can still race an entry's last metadata lookup.
+        let stageFD = stageLock.handle.fileDescriptor
+        let changed = BoltError("The staged files changed before publication.")
+        let count = max(tree.files.count, tree.folders.count)
+        // Poll in batches and again before the final file and root lookups.
+        let batchSize = 8
+        for index in (0..<count).reversed() {
+            if index == count - 1 || index == 0 || (index + 1).isMultiple(of: batchSize) { try check() }
+            if index < tree.files.count {
+                let item = tree.files[index]
+                let path = Self.location(item, single: single)
+                guard verified[item.path]?.version.matches(path, in: stageFD) == true else { throw changed }
+            }
+            if index < tree.folders.count {
+                let (path, version) = tree.folders[index]
+                guard version.matches(path, in: stageFD) else { throw changed }
+            }
         }
     }
 
@@ -602,10 +658,12 @@ final class Destination {
             // Skip known collisions cheaply. RENAME_EXCL still decides races.
             var info = stat()
             if fstatat(folderFD, filename, &info, AT_SYMLINK_NOFOLLOW) == 0 { continue }
-            try validatePayload(rehash: rehash)
+            let tree = try validatePayload(rehash: rehash)
+            // Release the potentially large arrays after the rename attempt.
+            defer { withExtendedLifetime(tree) {} }
+            try recheckVersions(tree)
             try checkStage()
             // An exclusive rename commits the transfer, even if cancellation follows.
-            try check()
             if renameatx_np(stageLock.handle.fileDescriptor, Self.payloadName, folderFD, filename, UInt32(RENAME_EXCL)) == 0 {
                 let stageName = stage.lastPathComponent
                 if (try? Self.folderIdentity(stageName, in: folderFD)) == stageLock.identity {
