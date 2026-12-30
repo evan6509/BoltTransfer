@@ -143,6 +143,8 @@ final class Session {
             return try transfer(offer.manifest, selection: nil, destination: destination)
         } catch {
             if error is DeliveryUnconfirmed || error is PeerFailure { throw error }
+            // A transport timeout already closed the wire. Don't start another send.
+            guard (try? wire.check()) != nil else { throw error }
             let message = (error as? BoltError)?.message ?? "The other Mac couldn’t complete the transfer."
             try? wire.send(.failure, Data(message.utf8.prefix(1024)))
             throw error

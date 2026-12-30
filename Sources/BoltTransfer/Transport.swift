@@ -162,9 +162,11 @@ final class Completion<Value>: @unchecked Sendable {
     }
 
     func wait(until deadline: DispatchTime,
-              timeoutMessage: String = "The other Mac stopped responding. Check the cable and retry.") throws -> Value {
-        if ready.wait(timeout: deadline) == .timedOut {
-            finish(.failure(BoltError(timeoutMessage)))
+              timeoutMessage: String = "The other Mac stopped responding. Check the cable and retry.",
+              onTimeout: () -> Void = {}) throws -> Value {
+        // A callback can win the race between the semaphore deadline and finish().
+        if ready.wait(timeout: deadline) == .timedOut, finish(.failure(BoltError(timeoutMessage))) {
+            onTimeout()
         }
         return try lock.withLock { try result!.get() }
     }
@@ -175,9 +177,16 @@ final class Completion<Value>: @unchecked Sendable {
 final class TCPWire: Wire, @unchecked Sendable {
     static let chunk = 2 * 1024 * 1024
     static let controlLimit = 8 * 1024 * 1024
+
+    struct Timeouts {
+        var start: TimeInterval = 20
+        var send: TimeInterval = 120
+        var readDeadline: (Int) -> DispatchTime = { .now() + .seconds($0) }
+    }
+
     private let connection: NWConnection
     private let interface: NWInterface
-    private let readDeadline: (Int) -> DispatchTime
+    private let timeouts: Timeouts
     private let queue = DispatchQueue(label: "BoltTransfer.network", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
@@ -195,11 +204,10 @@ final class TCPWire: Wire, @unchecked Sendable {
         greeting = data
     }
 
-    init(_ connection: NWConnection, interface: NWInterface,
-         readDeadline: @escaping (Int) -> DispatchTime = { .now() + .seconds($0) }) {
+    init(_ connection: NWConnection, interface: NWInterface, timeouts: Timeouts = Timeouts()) {
         self.connection = connection
         self.interface = interface
-        self.readDeadline = readDeadline
+        self.timeouts = timeouts
     }
 
     func start() throws -> String {
@@ -233,7 +241,7 @@ final class TCPWire: Wire, @unchecked Sendable {
             if !viable { self?.cancel() }
         }
         connection.start(queue: queue)
-        try gate.wait(until: .now() + 20)
+        try wait(gate, until: .now() + timeouts.start)
         let value = try SecureLink.code(for: connection)
         code = value
         return value
@@ -254,11 +262,20 @@ final class TCPWire: Wire, @unchecked Sendable {
         lock.withLock { stopLocked() }
     }
 
-    private func stopLocked() {
+    private func wait<T>(_ gate: Completion<T>, until deadline: DispatchTime) throws -> T {
+        try gate.wait(until: deadline) {
+            // Pending I/O can still consume or emit bytes. Abandon the stream before unwinding.
+            lock.withLock { stopLocked(force: true) }
+        }
+    }
+
+    private func stopLocked(force: Bool = false) {
         guard !stopped else { return }
         stopped = true
         interruptConsent?()
-        connection.cancel()
+        headers.removeAll()
+        if force { connection.forceCancel() }
+        else { connection.cancel() }
     }
 
     // The session worker owns the stream. While it's waiting on the UI, lend
@@ -313,12 +330,12 @@ final class TCPWire: Wire, @unchecked Sendable {
                 if let error { gate.finish(.failure(error)) } else { gate.finish(.success(())) }
             })
         }
-        try gate.wait(until: .now() + 120)
+        try wait(gate, until: .now() + timeouts.send)
     }
 
     private func exact(_ count: Int, timeout: Int) throws -> Data {
         // Share a single deadline across all fragments of this header or body.
-        lazy var deadline = readDeadline(timeout)
+        lazy var deadline = timeouts.readDeadline(timeout)
         var buffer = Data()
         while buffer.count < count {
             try check()
@@ -328,7 +345,7 @@ final class TCPWire: Wire, @unchecked Sendable {
                 if let data, !data.isEmpty { gate.finish(.success(data)) }
                 else { gate.finish(.failure(error ?? BoltError("The other Mac disconnected."))) }
             }
-            let part = try gate.wait(until: deadline)
+            let part = try wait(gate, until: deadline)
             if part.count == count { return part }
             buffer.append(part)
         }
@@ -347,7 +364,9 @@ final class TCPWire: Wire, @unchecked Sendable {
         }
         let timeout = expected.headerTimeout(afterHashing: bytes)
         let pending = lock.withLock { headers.isEmpty ? nil : headers.removeFirst() }
-        let header = [UInt8](try pending?.wait(until: readDeadline(timeout)) ?? exact(8, timeout: timeout))
+        let headerData = try pending.map { try wait($0, until: timeouts.readDeadline(timeout)) }
+            ?? exact(8, timeout: timeout)
+        let header = [UInt8](headerData)
         let length = header.suffix(4).reduce(0) { ($0 << 8) | Int($1) }
         guard header.prefix(3) == [0x42, 0x54, 1], let type = Frame(rawValue: header[3]),
               type == expected || type == .failure,

@@ -153,11 +153,12 @@ extension TransferTests {
         let pending = expectation(description: "Waiting for verification")
         let finished = expectation(description: "Read cancelled")
         var limits = [Int]()
-        let client: Wire = TCPWire(connection, interface: interface) { seconds in
+        let timeouts = TCPWire.Timeouts(readDeadline: { seconds in
             limits.append(seconds)
             if limits.count == 3 { pending.fulfill() }
             return .now() + .seconds(seconds)
-        }
+        })
+        let client: Wire = TCPWire(connection, interface: interface, timeouts: timeouts)
         defer { client.cancel() }
         _ = try client.start()
         XCTAssertEqual(try client.read(.payload, afterHashing: 100 << 30), Data([42]))
