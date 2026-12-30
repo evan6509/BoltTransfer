@@ -26,6 +26,20 @@ final class StageOwnershipTests: XCTestCase {
         Data(SHA256.hash(data: try XCTUnwrap(file.read(upToCount: Int(item.size)))))
     }
 
+    func testDisplacedOwnerCannotWriteOrPublishTheReplacementStage() throws {
+        let previous = try Destination(manifest, in: root)
+        let writer = try previous.partial(item)
+        try writer.write(contentsOf: Data([1]))
+        try FileManager.default.moveItem(at: previous.stage, to: root.appendingPathComponent("moved"))
+        let next = try Destination(manifest, in: root)
+        let nextWriter = try next.partial(item)
+        XCTAssertThrowsError(try previous.publish(rehash: digest))
+        XCTAssertThrowsError(try writer.write(contentsOf: Data([2])))
+        XCTAssertThrowsError(try previous.partial(item))
+        try nextWriter.close()
+        XCTAssertEqual(try Data(contentsOf: next.payload), Data())
+    }
+
     func testExclusiveFromEmptyPartialThroughVerificationAndPublication() throws {
         let owner = try Destination(manifest, in: root)
         assertBusy(manifest)

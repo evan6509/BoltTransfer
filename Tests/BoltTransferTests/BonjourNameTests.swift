@@ -13,6 +13,21 @@ final class BonjourNameTests: XCTestCase {
                        file: file, line: line)
     }
 
+    func testRepeatedAdvertisementsKeepLaunchIDWhenShortNamesMatch() {
+        let prefix = String(repeating: "界", count: 83)
+        let local = Discovery(computerName: prefix + "A")
+        let other = Discovery(computerName: prefix + "B")
+        let first = NWTXTRecord(local.txtRecord.data).dictionary
+        let retry = NWTXTRecord(local.txtRecord.data).dictionary
+        let second = NWTXTRecord(other.txtRecord.data).dictionary
+        XCTAssertEqual(first, retry)
+        XCTAssertEqual(first["name"], prefix)
+        XCTAssertEqual(second["name"], prefix)
+        XCTAssertEqual(first["id"], local.id)
+        XCTAssertEqual(second["id"], other.id)
+        XCTAssertNotEqual(local.id, other.id)
+    }
+
     func testNormalNamesAreUnchanged() {
         for name in ["Studio Mac", "Renée’s Mac 💻", "Mac = Air"] {
             checkName(name, expected: name)

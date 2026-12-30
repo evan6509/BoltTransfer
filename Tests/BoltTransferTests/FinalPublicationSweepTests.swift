@@ -102,6 +102,15 @@ final class FinalPublicationSweepTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: payload.appendingPathComponent(".extra")), changed)
     }
 
+    func testCancelAfterStageCheckBeforeRename() throws {
+        let destination = try batch(in: root) {}
+        XCTAssertThrowsError(try destination.publish(beforeRename: {
+            throw CancellationError()
+        }, rehash: digest)) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.payload.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("BoltTransfer Files").path))
+    }
+
     func testCancelAtLastCheckAfterExclusiveCollisionThenResume() throws {
         let original = root.appendingPathComponent("BoltTransfer Files")
         let next = root.appendingPathComponent("BoltTransfer Files 2")

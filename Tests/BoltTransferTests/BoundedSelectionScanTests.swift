@@ -18,6 +18,15 @@ final class BoundedSelectionScanTests: XCTestCase {
                        file: file, line: line)
     }
 
+    func testSiblingDirectoriesCanEachReachTheDepthLimit() throws {
+        for name in ["a", "b"] {
+            var leaf = root.appendingPathComponent(name)
+            for _ in 2..<64 { leaf.appendPathComponent("d") }
+            try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
+        }
+        XCTAssertEqual(try Selection.scan([root]).manifest.entries.count, 1 + 2 * 63)
+    }
+
     func testStopsAtFirstChildBeyond64Components() throws {
         var leaf = root!
         for _ in 1..<64 { leaf.appendPathComponent("d") }

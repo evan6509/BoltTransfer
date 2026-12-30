@@ -645,7 +645,7 @@ final class Destination {
         return stem + suffix + (ext.isEmpty ? "" : "." + ext)
     }
 
-    func publish(rehash: (FileHandle, Entry) throws -> Data) throws -> URL {
+    func publish(beforeRename: () throws -> Void = {}, rehash: (FileHandle, Entry) throws -> Data) throws -> URL {
         defer { withExtendedLifetime(self) {} }
         try writer?.close()
         let name = single ? manifest.entries[0].path : "BoltTransfer Files"
@@ -663,6 +663,7 @@ final class Destination {
             defer { withExtendedLifetime(tree) {} }
             try recheckVersions(tree)
             try checkStage()
+            try beforeRename()
             // An exclusive rename commits the transfer, even if cancellation follows.
             if renameatx_np(stageLock.handle.fileDescriptor, Self.payloadName, folderFD, filename, UInt32(RENAME_EXCL)) == 0 {
                 let stageName = stage.lastPathComponent

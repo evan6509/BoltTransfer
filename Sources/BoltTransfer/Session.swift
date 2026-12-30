@@ -194,7 +194,7 @@ final class Session {
         // acknowledgment must never prompt a retry of the saved files.
         if let destination {
             try wire.check()
-            result = try destination.publish(rehash: stagedDigest)
+            result = try destination.publish(beforeRename: wire.check, rehash: stagedDigest)
             do {
                 try wire.signal(.done)
                 try wire.expect(.receipt)

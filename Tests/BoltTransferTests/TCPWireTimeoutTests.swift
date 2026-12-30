@@ -49,6 +49,17 @@ final class TCPWireTimeoutTests: XCTestCase {
         assertTimeout(wire) { _ = try session.run(operation) }
     }
 
+    func testStalledReceiptPreventsReuseOfEstablishedConnection() throws {
+        try withLoopback(.init(send: 0.1, readDeadline: { _ in .now() + 0.03 })) { wire, _, _ in
+            assertTimeout(wire) { try wire.expect(.receipt) }
+            XCTAssertThrowsError(try wire.start())
+            XCTAssertThrowsError(try wire.signal(.failure))
+            XCTAssertThrowsError(try wire.expect(.receipt)) { error in
+                XCTAssertEqual((error as? BoltError)?.message, "The wired connection closed.")
+            }
+        }
+    }
+
     func testStalledStartClosesBeforeSessionCleanup() throws {
         try withLoopback(.init(start: 0.03, send: 0.1), stallStart: true) { wire, _, _ in
             runSession(wire, .receive)
