@@ -59,12 +59,29 @@ struct Manifest: Codable, Equatable {
 }
 
 struct Selection {
+    // Keep filesystem identity and precise timestamps out of the wire manifest and resume ID.
+    private struct Source {
+        let url: URL
+        let entry: Entry
+        let device: dev_t
+        let inode: ino_t
+        let modified: timespec
+        let changed: timespec
+
+        func matches(_ info: stat) -> Bool {
+            info.st_mode & S_IFMT == S_IFREG && info.st_size == entry.size &&
+            info.st_dev == device && info.st_ino == inode &&
+            info.st_mtimespec.tv_sec == modified.tv_sec && info.st_mtimespec.tv_nsec == modified.tv_nsec &&
+            info.st_ctimespec.tv_sec == changed.tv_sec && info.st_ctimespec.tv_nsec == changed.tv_nsec
+        }
+    }
+
     let manifest: Manifest
-    let urls: [String: URL]
+    private let sources: [String: Source]
 
     static func scan(_ roots: [URL], check: () throws -> Void = {}) throws -> Selection {
         var entries = [Entry]()
-        var urls = [String: URL]()
+        var sources = [String: Source]()
         func add(_ url: URL, path: String) throws {
             try check()
             guard Manifest.safeName(url.lastPathComponent) else {
@@ -80,15 +97,17 @@ struct Selection {
                 throw BoltError("Links and special files can’t be sent. Remove “\(url.lastPathComponent)” and try again.")
             }
             let directory = kind == S_IFDIR
-            entries.append(Entry(path: path, size: directory ? 0 : info.st_size, directory: directory,
-                                 modified: modification(info)))
+            let entry = Entry(path: path, size: directory ? 0 : info.st_size, directory: directory,
+                              modified: modification(info))
+            entries.append(entry)
             if directory {
                 let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
                 for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
                     try add(child, path: path + "/" + child.lastPathComponent)
                 }
             } else {
-                urls[path] = url
+                sources[path] = Source(url: url, entry: entry, device: info.st_dev, inode: info.st_ino,
+                                       modified: info.st_mtimespec, changed: info.st_ctimespec)
             }
         }
         for url in roots.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
@@ -96,7 +115,7 @@ struct Selection {
         }
         let manifest = Manifest(entries: entries)
         try manifest.validate()
-        return Selection(manifest: manifest, urls: urls)
+        return Selection(manifest: manifest, sources: sources)
     }
 
     static func modification(_ info: stat) -> Double {
@@ -104,16 +123,18 @@ struct Selection {
     }
 
     func source(_ item: Entry) throws -> FileHandle {
-        guard let url = urls[item.path] else { throw BoltError("Missing source file.") }
-        let handle = try openFile(url, writing: false)
+        guard let source = sources[item.path] else { throw BoltError("Missing source file.") }
+        let handle = try openFile(source.url, writing: false)
         try verifySource(handle, item)
         return handle
     }
 
     func verifySource(_ handle: FileHandle, _ item: Entry) throws {
+        // An open descriptor can still refer to the original file after its path is replaced.
         var info = stat()
-        guard fstat(handle.fileDescriptor, &info) == 0, info.st_size == item.size,
-              Self.modification(info) == item.modified else {
+        guard let source = sources[item.path], source.entry == item,
+              fstat(handle.fileDescriptor, &info) == 0, source.matches(info),
+              lstat(source.url.path, &info) == 0, source.matches(info) else {
             throw BoltError("“\(item.path)” changed while sending. Select it again.")
         }
     }
