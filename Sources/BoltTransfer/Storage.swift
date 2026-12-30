@@ -132,13 +132,15 @@ private func openFile(_ url: URL, writing: Bool) throws -> FileHandle {
     return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 }
 
-struct Destination {
+final class Destination {
     let manifest: Manifest
     let folder: URL
     let stage: URL
     let payload: URL
     let single: Bool
     let offsets: [String: Int64]
+    private let stageLock: FileHandle
+    private weak var writer: FileHandle?
 
     init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil) throws {
         try manifest.validate()
@@ -151,6 +153,7 @@ struct Destination {
         let single = manifest.roots.count == 1
         self.single = single
         try Self.ensureFolder(stage)
+        stageLock = try Self.lockStage(stage)
         if !single { try Self.ensureFolder(payload) }
         var offsets: [String: Int64] = [:]
         for entry in manifest.entries {
@@ -177,6 +180,37 @@ struct Destination {
         }
     }
 
+    // Lock the directory itself before inspecting or creating any payload.
+    // Closing the descriptor (including on failed init or process exit) releases it.
+    private static func lockStage(_ url: URL) throws -> FileHandle {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK
+        let fd = Darwin.open(url.path, flags)
+        guard fd >= 0 else {
+            if errno == EWOULDBLOCK {
+                throw BoltError("Another session is already receiving these files here. Wait for it to finish and retry.")
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try checkStage(url, lock: lock)
+        return lock
+    }
+
+    // A previous receiver must not act on a new stage at the same path.
+    private static func checkStage(_ url: URL, lock: FileHandle) throws {
+        let current = try folderInfo(url)
+        var locked = stat()
+        guard fstat(lock.fileDescriptor, &locked) == 0,
+              locked.st_dev == current.st_dev, locked.st_ino == current.st_ino else {
+            throw BoltError("The staging folder was replaced.")
+        }
+    }
+
+    deinit {
+        // A retained writer must never outlive our exclusive access to its stage.
+        try? writer?.close()
+    }
+
     private static func location(_ item: Entry, payload: URL, single: Bool) -> URL {
         let relative = item.path.split(separator: "/").dropFirst(single ? 1 : 0).joined(separator: "/")
         return relative.isEmpty ? payload : payload.appendingPathComponent(relative)
@@ -186,12 +220,19 @@ struct Destination {
         if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        _ = try folderInfo(url)
+    }
+
+    private static func folderInfo(_ url: URL) throws -> stat {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
               info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
+        return info
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
+        try writer?.close()
+        try Self.checkStage(stage, lock: stageLock)
         let handle = try openFile(Self.location(item, payload: payload, single: single), writing: true)
         let offset = try handle.seekToEnd()
         guard offset == UInt64(offsets[item.path, default: 0]) else {
@@ -207,10 +248,14 @@ struct Destination {
                 throw BoltError("The destination disk is full.")
             }
         }
+        writer = handle
         return handle
     }
 
     func publish() throws -> URL {
+        defer { withExtendedLifetime(stageLock) {} }
+        try writer?.close()
+        try Self.checkStage(stage, lock: stageLock)
         let name = single ? manifest.entries[0].path : "BoltTransfer Files"
         let isDirectory = !single || manifest.entries[0].directory
         if isDirectory {

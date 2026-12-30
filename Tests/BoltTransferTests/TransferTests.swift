@@ -127,11 +127,11 @@ extension TransferTests {
         let url = base.appendingPathComponent("resumed.bin")
         try Data([10,20,30,40]).write(to: url)
         let manifest = try Selection.scan([url]).manifest
-        let destination = try Destination(manifest, in: inbox)
-        try Data([99,99]).write(to: destination.payload)
+        let payload = try Destination(manifest, in: inbox).payload
+        try Data([99,99]).write(to: payload)
         _ = try exchange(.send([url]), corrupt: true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.appendingPathComponent("resumed.bin").path))
-        XCTAssertEqual(try Data(contentsOf: destination.payload).count, 0)
+        XCTAssertEqual(try Data(contentsOf: payload).count, 0)
         let (_, received) = try exchange(.send([url]))
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(received?.destination)), Data([10,20,30,40]))
     }
