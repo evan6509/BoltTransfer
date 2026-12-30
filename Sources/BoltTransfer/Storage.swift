@@ -111,7 +111,8 @@ struct Selection {
             entries.append(entry)
             if directory {
                 var names = [String]()
-                try forEachChild(of: url) { name in
+                let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                try forEachChild(in: fd) { name in
                     try check()
                     guard depth < Manifest.maxComponents, remaining > 0 else { throw tooLarge }
                     remaining -= 1
@@ -135,38 +136,13 @@ struct Selection {
         return Selection(manifest: manifest, sources: sources)
     }
 
-    // Read one name at a time so cancellation and limits can stop a wide directory before sorting.
-    fileprivate static func forEachChild(of url: URL, visit: (String) throws -> Void) throws {
-        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        guard let directory = fdopendir(fd) else {
-            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            Darwin.close(fd)
-            throw error
-        }
-        defer { closedir(directory) }
-        while true {
-            errno = 0
-            guard let entry = readdir(directory) else {
-                if errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                return
-            }
-            let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
-                String(bytes: $0.prefix(length), encoding: .utf8)
-            }
-            guard let name else { throw BoltError("This item has an unsupported name.") }
-            if name != "." && name != ".." { try visit(name) }
-        }
-    }
-
     static func modification(_ info: stat) -> Double {
         Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9
     }
 
     func source(_ item: Entry) throws -> FileHandle {
         guard let source = sources[item.path] else { throw BoltError("Missing source file.") }
-        let handle = try openFile(source.url, writing: false).handle
+        let handle = try openFile(source.url.path, writing: false).handle
         try verifySource(handle, item)
         return handle
     }
@@ -182,9 +158,34 @@ struct Selection {
     }
 }
 
-private func openFile(_ url: URL, writing: Bool) throws -> (handle: FileHandle, info: stat) {
-    let flags = (writing ? O_RDWR | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
-    let fd = Darwin.open(url.path, flags, 0o600)
+// Takes ownership of the descriptor. Read one name at a time so checks can stop early.
+private func forEachChild(in fd: Int32, visit: (String) throws -> Void) throws {
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    guard let directory = fdopendir(fd) else {
+        let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        Darwin.close(fd)
+        throw error
+    }
+    defer { closedir(directory) }
+    while true {
+        errno = 0
+        guard let entry = readdir(directory) else {
+            if errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            return
+        }
+        let length = Int(entry.pointee.d_namlen)
+        let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+            String(bytes: $0.prefix(length), encoding: .utf8)
+        }
+        guard let name else { throw BoltError("This item has an unsupported name.") }
+        if name != "." && name != ".." { try visit(name) }
+    }
+}
+
+private func openFile(_ path: String, in directory: Int32 = AT_FDCWD, writing: Bool) throws -> (handle: FileHandle, info: stat) {
+    let noFollow = directory == AT_FDCWD ? O_NOFOLLOW : O_NOFOLLOW_ANY
+    let flags = (writing ? O_RDWR | O_CREAT : O_RDONLY) | noFollow | O_CLOEXEC | O_NONBLOCK
+    let fd = Darwin.openat(directory, path, flags, 0o600)
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
@@ -204,9 +205,10 @@ private struct FileIdentity: Equatable {
         inode = info.st_ino
     }
 
-    func matchesRegularFile(_ url: URL) -> Bool {
+    func matchesRegularFile(_ path: String, in directory: Int32) -> Bool {
         var info = stat()
-        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && Self(info) == self
+        return fstatat(directory, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 &&
+            info.st_mode & S_IFMT == S_IFREG && Self(info) == self
     }
 }
 
@@ -246,16 +248,19 @@ private struct StagedVersion: Equatable {
 }
 
 final class Destination {
+    private static let payloadName = "contents"
     let manifest: Manifest
     let folder: URL
     let stage: URL
     let payload: URL
     let single: Bool
     let offsets: [String: Int64]
+    private let folderHandle: FileHandle
+    private let resolvedFolderPath: String
     private let stageLock: (handle: FileHandle, identity: FileIdentity)
-    private weak var writer: FileHandle?
     private let check: () throws -> Void
-    private let directories: [(url: URL, identity: FileIdentity)]
+    private weak var writer: FileHandle?
+    private var directories = [String: FileIdentity]()
     private var verified = [String: (version: StagedVersion, digest: Data)]()
 
     init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil, check: @escaping () throws -> Void = {}) throws {
@@ -263,12 +268,21 @@ final class Destination {
         self.check = check
         self.manifest = manifest
         self.folder = folder.resolvingSymlinksInPath()
-        let stage = self.folder.appendingPathComponent(".bolttransfer-" + (try manifest.transferID()) + ".partial")
-        self.stage = stage
-        let payload = stage.appendingPathComponent("contents")
-        self.payload = payload
+        // Foundation can retain /var and /tmp aliases in the user-facing URL.
+        // Resolve them once before requiring link-free lookups of the chosen folder.
+        guard let resolved = realpath(self.folder.path, nil) else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { free(resolved) }
+        self.resolvedFolderPath = String(cString: resolved)
+        let folderFD = Darwin.open(resolved, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard folderFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        self.folderHandle = FileHandle(fileDescriptor: folderFD, closeOnDealloc: true)
+        let stageName = ".bolttransfer-" + (try manifest.transferID()) + ".partial"
+        self.stage = self.folder.appendingPathComponent(stageName, isDirectory: true)
         let single = manifest.roots.count == 1
         self.single = single
+        self.payload = stage.appendingPathComponent(Self.payloadName, isDirectory: !single || manifest.entries[0].directory)
         try check()
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
             .volumeAvailableCapacity.map(Int64.init)
@@ -278,25 +292,26 @@ final class Destination {
             }
         }
         // Reject an undersized fresh destination before creating its lock directory.
-        let existing = try Self.folderIdentity(stage) != nil
+        let existing = try Self.folderIdentity(stageName, in: folderFD) != nil
         var needed = manifest.total
         if !existing { try requireSpace(needed) }
         try check()
-        let stageLock = try Self.lockStage(stage)
+        let stageLock = try Self.lockStage(stageName, in: folderFD)
+        let stageFD = stageLock.handle.fileDescriptor
         self.stageLock = stageLock
         var offsets: [String: Int64] = [:]
         // Inspect existing partials without creating anything. Manifest validation
         // puts parents before children, so check each folder before looking below it.
-        if existing, try single || Self.folderIdentity(payload) != nil {
+        if existing, try single || Self.folderIdentity(Self.payloadName, in: stageFD) != nil {
             for entry in manifest.entries {
                 try check()
-                let target = Self.location(entry, payload: payload, single: single)
+                let target = Self.location(entry, single: single)
                 if entry.directory {
-                    _ = try Self.folderIdentity(target)
+                    _ = try Self.folderIdentity(target, in: stageFD)
                     continue
                 }
                 var info = stat()
-                if lstat(target.path, &info) == 0 {
+                if fstatat(stageFD, target, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 {
                     guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
                           info.st_size <= entry.size else { throw BoltError("An unsafe partial file was found.") }
                     offsets[entry.path] = info.st_size
@@ -309,23 +324,21 @@ final class Destination {
         self.offsets = offsets
         try check()
         try requireSpace(needed)
-        var directories = [(stage, stageLock.identity)]
-        if !single { directories.append((payload, try Self.ensureFolder(payload))) }
+        try checkStage()
+        if !single { try createDirectory(Self.payloadName) }
         for entry in manifest.entries where entry.directory {
             try check()
-            let target = Self.location(entry, payload: payload, single: single)
-            directories.append((target, try Self.ensureFolder(target)))
+            try createDirectory(Self.location(entry, single: single))
         }
-        self.directories = directories
         try check()
     }
 
     // Lock the directory itself before inspecting or creating any payload.
     // Closing the descriptor (including on failed init or process exit) releases it.
-    private static func lockStage(_ url: URL) throws -> (handle: FileHandle, identity: FileIdentity) {
-        let identity = try ensureFolder(url)
+    private static func lockStage(_ name: String, in folder: Int32) throws -> (handle: FileHandle, identity: FileIdentity) {
+        let identity = try ensureFolder(name, in: folder)
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK
-        let fd = Darwin.open(url.path, flags)
+        let fd = Darwin.openat(folder, name, flags)
         guard fd >= 0 else {
             if errno == EWOULDBLOCK {
                 throw BoltError("Another session is already receiving these files here. Wait for it to finish and retry.")
@@ -334,7 +347,7 @@ final class Destination {
         }
         let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var info = stat()
-        guard fstat(fd, &info) == 0, FileIdentity(info) == identity, try folderIdentity(url) == identity else {
+        guard fstat(fd, &info) == 0, FileIdentity(info) == identity, try folderIdentity(name, in: folder) == identity else {
             throw BoltError("A staging folder was replaced.")
         }
         return (lock, identity)
@@ -354,39 +367,86 @@ final class Destination {
         return bytes
     }
 
-    private static func location(_ item: Entry, payload: URL, single: Bool) -> URL {
+    private static func location(_ item: Entry, single: Bool) -> String {
         let relative = item.path.split(separator: "/").dropFirst(single ? 1 : 0).joined(separator: "/")
-        return relative.isEmpty ? payload : payload.appendingPathComponent(relative)
+        return relative.isEmpty ? payloadName : payloadName + "/" + relative
     }
 
-    private static func folderIdentity(_ url: URL) throws -> FileIdentity? {
+    private static func folderIdentity(_ path: String, in directory: Int32) throws -> FileIdentity? {
         var info = stat()
-        guard lstat(url.path, &info) == 0 else {
+        guard fstatat(directory, path, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 else {
             if errno == ENOENT { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        return try checkedFolder(info)
+    }
+
+    private static func checkedFolder(_ info: stat) throws -> FileIdentity {
         guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
               info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
         return FileIdentity(info)
     }
 
-    private static func ensureFolder(_ url: URL) throws -> FileIdentity {
-        if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
+    private static func ensureFolder(_ name: String, in directory: Int32) throws -> FileIdentity {
+        if mkdirat(directory, name, 0o700) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard let identity = try folderIdentity(url) else { throw POSIXError(.ENOENT) }
+        guard let identity = try folderIdentity(name, in: directory) else { throw POSIXError(.ENOENT) }
         return identity
+    }
+
+    private func checkStage() throws {
+        var current = stat(), original = stat()
+        guard fstatat(AT_FDCWD, resolvedFolderPath, &current, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+              fstat(folderHandle.fileDescriptor, &original) == 0,
+              FileIdentity(current) == FileIdentity(original),
+              try Self.folderIdentity(stage.lastPathComponent, in: folderHandle.fileDescriptor) == stageLock.identity else {
+            throw BoltError("A staging folder was replaced.")
+        }
+    }
+
+    // Pin the checked parent until the operation finishes. O_NOFOLLOW_ANY rejects
+    // links anywhere between the locked stage and that parent in the open itself.
+    private func openDirectory(_ path: String) throws -> Int32 {
+        guard let identity = directories[path] else { throw BoltError("A staging folder is missing.") }
+        let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY
+        let fd = Darwin.openat(stageLock.handle.fileDescriptor, path, flags)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (try? Self.checkedFolder(info)) == identity else {
+            Darwin.close(fd)
+            throw BoltError("A staging folder was replaced.")
+        }
+        return fd
+    }
+
+    private func withParent<T>(of path: String, _ body: (Int32, String) throws -> T) throws -> T {
+        // POSIX treats every slash as a separator, even inside a grapheme cluster.
+        let scalars = path.unicodeScalars
+        guard let slash = scalars.lastIndex(of: "/") else {
+            return try body(stageLock.handle.fileDescriptor, path)
+        }
+        let fd = try openDirectory(String(scalars[..<slash]))
+        defer { Darwin.close(fd) }
+        return try body(fd, String(scalars[scalars.index(after: slash)...]))
+    }
+
+    private func createDirectory(_ path: String) throws {
+        let identity = try withParent(of: path) { parent, name in try Self.ensureFolder(name, in: parent) }
+        directories[path] = identity
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
         try writer?.close()
-        guard try Self.folderIdentity(stage) == stageLock.identity else {
-            throw BoltError("A staging folder was replaced.")
-        }
+        try checkStage()
         try check()
-        let (handle, info) = try openFile(Self.location(item, payload: payload, single: single), writing: true)
+        let path = Self.location(item, single: single)
+        let (handle, info) = try withParent(of: path) { parent, name in
+            try openFile(name, in: parent, writing: true)
+        }
         let offset = try handle.seekToEnd()
-        guard info.st_size == offsets[item.path, default: 0], offset == info.st_size else {
+        guard info.st_size == offsets[item.path, default: 0], offset == info.st_size,
+              FileIdentity(info).matchesRegularFile(path, in: stageLock.handle.fileDescriptor) else {
             throw BoltError("The partial file changed. Retry this transfer.")
         }
         if let allocated = Self.allocatedBytes(info), allocated < item.size {
@@ -410,8 +470,10 @@ final class Destination {
         try file.seek(toOffset: 0)
         let actual = try digest(file, item)
         try check()
-        let target = Self.location(item, payload: payload, single: single)
-        guard try StagedVersion(file, item: item) == version, version.identity.matchesRegularFile(target) else {
+        let target = Self.location(item, single: single)
+        try checkStage()
+        guard try StagedVersion(file, item: item) == version,
+              version.identity.matchesRegularFile(target, in: stageLock.handle.fileDescriptor) else {
             throw BoltError("A staged file changed during verification.")
         }
         guard actual == expected else {
@@ -422,11 +484,12 @@ final class Destination {
     }
 
     private func reopenVerified(_ item: Entry) throws -> FileHandle {
-        let target = Self.location(item, payload: payload, single: single)
-        guard let proof = verified[item.path], proof.version.identity.matchesRegularFile(target) else {
+        let target = Self.location(item, single: single)
+        let stageFD = stageLock.handle.fileDescriptor
+        guard let proof = verified[item.path], proof.version.identity.matchesRegularFile(target, in: stageFD) else {
             throw BoltError("A verified file is missing or was replaced.")
         }
-        let file = try openFile(target, writing: false).handle
+        let file = try openFile(target, in: stageFD, writing: false).handle
         guard try StagedVersion(file, item: item) == proof.version else {
             throw BoltError("A staged file changed after verification.")
         }
@@ -446,27 +509,23 @@ final class Destination {
                 throw BoltError("A staged file changed after verification.")
             }
         }
-        for directory in directories {
-            try check()
-            guard try Self.folderIdentity(directory.url) == directory.identity else {
-                throw BoltError("A staging folder was replaced.")
-            }
-        }
-        // Enumerate only known payload directories, one child at a time. The
-        // staging wrapper itself is never part of the published tree.
+        // Enumerate only the directories we created or accepted, without following
+        // replacements or recursing into unexpected entries.
+        try check()
+        try checkStage()
         let unexpected = BoltError("Unexpected files were found in the staging folder.")
         var expected = Set<String>()
         for item in manifest.entries.dropFirst(single ? 1 : 0) {
             try check()
-            let path = Self.location(item, payload: payload, single: single).path
-            guard expected.insert(path).inserted else { throw unexpected }
+            guard expected.insert(Self.location(item, single: single)).inserted else { throw unexpected }
         }
-        for directory in directories.dropFirst() {
+        for path in directories.keys {
             try check()
-            let prefix = directory.url.path + "/"
-            try Selection.forEachChild(of: directory.url) { name in
+            let fd = try openDirectory(path)
+            do { try check() } catch { Darwin.close(fd); throw error }
+            try forEachChild(in: fd) { name in
                 try check()
-                guard expected.remove(prefix + name) != nil else { throw unexpected }
+                guard expected.remove(path + "/" + name) != nil else { throw unexpected }
             }
         }
         guard expected.isEmpty else { throw unexpected }
@@ -492,23 +551,28 @@ final class Destination {
     }
 
     func publish(rehash: (FileHandle, Entry) throws -> Data) throws -> URL {
-        defer { withExtendedLifetime(stageLock) {} }
+        defer { withExtendedLifetime(self) {} }
         try writer?.close()
         let name = single ? manifest.entries[0].path : "BoltTransfer Files"
+        guard !name.unicodeScalars.contains("/") else { throw BoltError("The destination name is unsafe.") }
         let isDirectory = !single || manifest.entries[0].directory
+        let folderFD = folderHandle.fileDescriptor
         for index in 1...10000 {
             try check()
             let filename = index == 1 ? name : Self.collisionName(name, isDirectory: isDirectory, index: index)
-            let url = folder.appendingPathComponent(filename)
             // Skip known collisions cheaply. RENAME_EXCL still decides races.
             var info = stat()
-            if lstat(url.path, &info) == 0 { continue }
+            if fstatat(folderFD, filename, &info, AT_SYMLINK_NOFOLLOW) == 0 { continue }
             try validatePayload(rehash: rehash)
-            // A successful exclusive rename commits the transfer, even if cancellation follows.
+            try checkStage()
+            // An exclusive rename commits the transfer, even if cancellation follows.
             try check()
-            if renamex_np(payload.path, url.path, UInt32(RENAME_EXCL)) == 0 {
-                _ = rmdir(stage.path)
-                return url
+            if renameatx_np(stageLock.handle.fileDescriptor, Self.payloadName, folderFD, filename, UInt32(RENAME_EXCL)) == 0 {
+                let stageName = stage.lastPathComponent
+                if (try? Self.folderIdentity(stageName, in: folderFD)) == stageLock.identity {
+                    _ = unlinkat(folderFD, stageName, AT_REMOVEDIR)
+                }
+                return folder.appendingPathComponent(filename, isDirectory: isDirectory)
             }
             guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
