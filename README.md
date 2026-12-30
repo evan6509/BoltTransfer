@@ -48,6 +48,8 @@ Each pull request merged into `main` triggers the release workflow for that exac
 
 The initial version is `v0.1.0`. Each new merge increments the highest stable tag’s patch number. Increase `CFBundleShortVersionString` in `Resources/Info.plist` to start a higher minor or major series. Reruns reuse the version already tagged at the merged commit. Release builds write that version into the packaged Info.plist before signing.
 
+If a run fails before tagging and a later commit containing that merge gets a stable `vX.Y.Z` tag, the release workflow refuses to package the older merge and names the superseding tag. Retry the tagged merge if needed. Avoid rerunning superseded workflows that predate this check. PR CI and local builds can still package older revisions.
+
 ## Implementation and limits
 
 - Discovery reads SystemConfiguration bridge membership and checks each member’s I/O Registry parent for Thunderbolt IP hardware. It uses the bridge’s live link state and scoped IPv4 or IPv6 address so a direct link works even when the default network path lists only Wi-Fi. Network.framework browsing, listening and connections require the chosen interface. Local Bonjour advertisements contain a launch ID, display name, version and supported mode. Unsupported bridge hardware or configurations fail closed.

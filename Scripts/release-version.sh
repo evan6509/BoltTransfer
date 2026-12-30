@@ -12,6 +12,17 @@ while read -r tag; do
     fi
 done < <(git tag --points-at HEAD --sort=-version:refname)
 
+# --contains includes HEAD itself. Exact tagged retries already returned above.
+if [[ "${1:-}" == --release ]]; then
+    containing_tags=$(git tag --contains HEAD)
+    while read -r tag; do
+        if [[ "$tag" =~ $pattern ]]; then
+            echo "A descendant tagged $tag supersedes this merge. Refusing to assign a new version." >&2
+            exit 1
+        fi
+    done <<< "$containing_tags"
+fi
+
 while read -r tag; do
     if [[ "$tag" =~ $pattern ]]; then
         IFS=. read -r major minor patch <<< "${tag#v}"

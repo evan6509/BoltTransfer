@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-RELEASE_VERSION=$(Scripts/release-version.sh)
+RELEASE_VERSION=$(Scripts/release-version.sh "$@")
 export RELEASE_VERSION
 test -n "$RELEASE_VERSION"
 swift test
