@@ -123,9 +123,9 @@ final class TransferAcknowledgmentTests: XCTestCase {
 
     func testPublicationFailureIsReportedToSender() throws {
         let receiver = try receiverWire()
-        let stage = try Destination(Selection.scan([source]).manifest, in: inbox)
+        let payload = try Destination(Selection.scan([source]).manifest, in: inbox).payload
         // Force publication to fail after verification, before any rename can succeed.
-        receiver.onVerified = { try FileManager.default.removeItem(at: stage.payload) }
+        receiver.onVerified = { try FileManager.default.removeItem(at: payload) }
         XCTAssertThrowsError(try receive(receiver))
         XCTAssertEqual(receiver.writes.suffix(2), [.verified, .failure])
         XCTAssertFalse(receiver.writes.contains(.done))

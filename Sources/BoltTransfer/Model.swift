@@ -56,14 +56,6 @@ struct Record: Identifiable, Codable {
     var summary: String { "\(sizeText(bytes)) · \(speedText(rate)) · \(durationText(elapsed))" }
 }
 
-extension Outcome {
-    func record(sent: Bool, route: String) -> Record {
-        Record(title: title, peer: peer, sent: sent, benchmark: benchmark, route: route,
-               bytes: bytes, rate: rate, elapsed: elapsed, destination: destination,
-               resumed: resumed, receiptWarning: receiptWarning)
-    }
-}
-
 private final class Prompt {
     let semaphore = DispatchSemaphore(value: 0)
     var answer: Decision = .deny
@@ -216,5 +208,13 @@ final class Model: ObservableObject {
 
     private func saveHistory() {
         UserDefaults.standard.set(try? JSONEncoder().encode(history), forKey: historyKey)
+    }
+}
+
+extension Outcome {
+    func record(sent: Bool, route: String) -> Record {
+        Record(title: title, peer: peer, sent: sent, benchmark: benchmark, route: route,
+               bytes: bytes, rate: rate, elapsed: elapsed, destination: destination,
+               resumed: resumed, receiptWarning: receiptWarning)
     }
 }
