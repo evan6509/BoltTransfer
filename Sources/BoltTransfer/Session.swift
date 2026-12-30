@@ -44,7 +44,7 @@ struct Hello: Codable {
     let transports: [String]
     let benchmark: Bool
 
-    static func decode(_ data: Data) throws -> Hello {
+    static func decodeRequest(_ data: Data) throws -> Hello {
         let hello = try JSONDecoder().decode(Hello.self, from: data)
         guard hello.transports.contains(transport) else { throw BoltError("Incompatible transport.") }
         guard Manifest.safeName(hello.name) else { throw BoltError("Invalid device name.") }
@@ -86,17 +86,18 @@ final class Session {
             if operation.outgoing {
                 if case .benchmark = operation { benchmark = true } else { benchmark = false }
                 try wire.put(.hello, Hello(name: name, transports: [Hello.transport], benchmark: benchmark))
-                let reply = try Hello.decode(wire.read(.hello))
+                let reply: Hello = try wire.get(.hello)
                 guard reply.transports == [Hello.transport], reply.benchmark == benchmark else {
                     throw BoltError("Incompatible transport.")
                 }
                 peer = reply.name
             } else {
-                let hello = try Hello.decode(wire.read(.hello))
+                let hello = try Hello.decodeRequest(wire.read(.hello))
                 peer = hello.name
                 benchmark = hello.benchmark
                 try wire.put(.hello, Hello(name: name, transports: [Hello.transport], benchmark: benchmark))
             }
+            guard Manifest.safeName(peer) else { throw BoltError("Invalid device name.") }
             guard case .allow = ask(.pair(name: peer, code: code)) else {
                 throw BoltError("Pairing declined.")
             }

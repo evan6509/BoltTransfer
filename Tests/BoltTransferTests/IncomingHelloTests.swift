@@ -44,4 +44,33 @@ extension TransferTests {
         }
         XCTAssertEqual(admitted, [valid])
     }
+
+    func testSenderRejectsInvalidRepliesBeforePairing() {
+        for reply in [
+            Hello(name: "Bad/Name", transports: ["tcp-tls-1"], benchmark: true),
+            Hello(name: "Receiver", transports: ["other", "tcp-tls-1"], benchmark: true),
+            Hello(name: "Receiver", transports: ["tcp-tls-1"], benchmark: false)
+        ] {
+            let sender = Session(wire: HelloReplyWire(reply), name: "Sender", ask: { _ in
+                XCTFail("Invalid reply reached pairing: \(reply)")
+                return .deny
+            }, update: { _ in })
+            XCTAssertThrowsError(try sender.run(.benchmark))
+        }
+    }
+}
+
+private final class HelloReplyWire: Wire {
+    let reply: Hello
+    init(_ reply: Hello) { self.reply = reply }
+    func start() throws -> String { "0000 0000" }
+    func cancel() {}
+    func check() throws {}
+    func send(_ frame: Frame, _ data: Data) throws {
+        XCTAssertTrue(frame == .hello || frame == .failure)
+    }
+    func read(_ expected: Frame) throws -> Data {
+        XCTAssertEqual(expected, .hello)
+        return try JSONEncoder().encode(reply)
+    }
 }

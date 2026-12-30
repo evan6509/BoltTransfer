@@ -163,7 +163,7 @@ final class TCPWire: Wire, @unchecked Sendable {
     func prepareIncoming() throws {
         _ = try start()
         let data = try read(.hello)
-        _ = try Hello.decode(data)
+        _ = try Hello.decodeRequest(data)
         greeting = data
     }
 
