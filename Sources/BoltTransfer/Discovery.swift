@@ -9,6 +9,28 @@ struct Peer: Identifiable, Hashable {
     let endpoint: NWEndpoint
 }
 
+// One identity per launch, shared by the UI, sessions and all listener advertisements.
+struct LocalPeer {
+    let id = UUID().uuidString
+    let name: String
+
+    init(computerName: String?) {
+        guard var candidate = computerName, Manifest.safeName(candidate) else {
+            name = "Mac"
+            return
+        }
+        // NWTXTRecord drops the entire "name=" entry above 249 value bytes.
+        // Shorten once for Bonjour, the local display and both hello messages.
+        while candidate.utf8.count > 249 { candidate.removeLast() }
+        let usable = Manifest.safeName(candidate) && !candidate.allSatisfy(\.isWhitespace)
+        name = usable ? candidate : "Mac"
+    }
+
+    var txtRecord: NWTXTRecord {
+        NWTXTRecord(["v": "1", "id": id, "name": name, "mode": "tcp-tls-1"])
+    }
+}
+
 enum Route: String, CaseIterable {
     case thunderbolt = "Thunderbolt Bridge"
     case ethernet = "Ethernet"
@@ -74,8 +96,9 @@ enum Hardware {
 // All NWBrowser, listener and monitor callbacks are delivered on main.
 final class Discovery: ObservableObject {
     static let service = "_bolttransfer._tcp"
-    let name: String
-    let id = UUID().uuidString
+    private let local = LocalPeer(computerName: Hardware.computerName)
+    var name: String { local.name }
+    var id: String { local.id }
     @Published var route = Route.thunderbolt {
         didSet { restart() }
     }
@@ -94,22 +117,6 @@ final class Discovery: ObservableObject {
     private var listener: NWListener?
     private var timer: Timer?
     private var pending: [UUID: TCPWire] = [:]
-
-    init(computerName: String? = Hardware.computerName) {
-        guard var candidate = computerName, Manifest.safeName(candidate) else {
-            name = "Mac"
-            return
-        }
-        // NWTXTRecord drops the entire "name=" entry above 249 value bytes.
-        // Shorten once for Bonjour, the local display and both hello messages.
-        while candidate.utf8.count > 249 { candidate.removeLast() }
-        let usable = Manifest.safeName(candidate) && !candidate.allSatisfy(\.isWhitespace)
-        name = usable ? candidate : "Mac"
-    }
-
-    var txtRecord: NWTXTRecord {
-        NWTXTRecord(["v": "1", "id": id, "name": name, "mode": "tcp-tls-1"])
-    }
 
     func start() {
         guard timer == nil else { return }
@@ -138,7 +145,7 @@ final class Discovery: ObservableObject {
             let listener = try NWListener(using: parameters)
             self.listener = listener
             listener.service = NWListener.Service(name: "Bolt-" + String(id.prefix(12)), type: Self.service,
-                                                  domain: nil, txtRecord: txtRecord)
+                                                  domain: nil, txtRecord: local.txtRecord)
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self, self.listener === listener else { return }
                 switch state {

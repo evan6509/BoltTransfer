@@ -5,11 +5,11 @@ import Network
 final class BonjourNameTests: XCTestCase {
     private func checkName(_ computerName: String?, expected: String,
                            file: StaticString = #filePath, line: UInt = #line) {
-        let discovery = Discovery(computerName: computerName)
-        let txt = NWTXTRecord(discovery.txtRecord.data).dictionary
-        XCTAssertEqual(discovery.name, expected, file: file, line: line)
-        XCTAssertTrue(Manifest.safeName(discovery.name), file: file, line: line)
-        XCTAssertEqual(txt, ["v": "1", "id": discovery.id, "name": discovery.name, "mode": "tcp-tls-1"],
+        let local = LocalPeer(computerName: computerName)
+        let txt = NWTXTRecord(local.txtRecord.data).dictionary
+        XCTAssertEqual(local.name, expected, file: file, line: line)
+        XCTAssertTrue(Manifest.safeName(local.name), file: file, line: line)
+        XCTAssertEqual(txt, ["v": "1", "id": local.id, "name": local.name, "mode": "tcp-tls-1"],
                        file: file, line: line)
     }
 
@@ -36,6 +36,21 @@ final class BonjourNameTests: XCTestCase {
         checkName(prefix + "界界界", expected: prefix + "界")
     }
 
+    func testRepeatedAdvertisementsKeepLaunchIDWhenShortNamesMatch() {
+        let prefix = String(repeating: "界", count: 83)
+        let local = LocalPeer(computerName: prefix + "A")
+        let other = LocalPeer(computerName: prefix + "B")
+        let first = NWTXTRecord(local.txtRecord.data).dictionary
+        let retry = NWTXTRecord(local.txtRecord.data).dictionary
+        let second = NWTXTRecord(other.txtRecord.data).dictionary
+        XCTAssertEqual(first, retry)
+        XCTAssertEqual(first["name"], prefix)
+        XCTAssertEqual(second["name"], prefix)
+        XCTAssertEqual(first["id"], local.id)
+        XCTAssertEqual(second["id"], other.id)
+        XCTAssertNotEqual(local.id, other.id)
+    }
+
     func testFallbackForInvalidOrUnusableNames() {
         let oversizedCharacter = "a" + String(repeating: "\u{301}", count: 125)
         for name in [nil, "", "Bad/Name", String(repeating: "A", count: 256),
@@ -46,12 +61,12 @@ final class BonjourNameTests: XCTestCase {
     }
 
     func testBothHellosMatchBonjourAndAcceptLongPeerNames() throws {
-        let discovery = Discovery(computerName: String(repeating: "界", count: 85))
-        let advertised = try XCTUnwrap(NWTXTRecord(discovery.txtRecord.data).dictionary["name"])
+        let local = LocalPeer(computerName: String(repeating: "界", count: 85))
+        let advertised = try XCTUnwrap(NWTXTRecord(local.txtRecord.data).dictionary["name"])
         for operation in [TransferOperation.send([]), .receive] {
             let wire = HelloWire()
             var pairingName: String?
-            let session = Session(wire: wire, name: discovery.name, ask: {
+            let session = Session(wire: wire, name: local.name, ask: {
                 if case .pair(let name, _) = $0 { pairingName = name }
                 return .deny
             }, update: { _ in })
