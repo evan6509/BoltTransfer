@@ -96,13 +96,15 @@ final class Model: ObservableObject {
     private var active: TCPWire?
     private var prompt: Prompt?
     private var cancelled = false
+    private let defaults: UserDefaults
     private let historyKey = "transferHistory.v1"
     var busy: Bool { active != nil }
     var selected: Peer? { recipient.resolve(in: discovery.peers) }
     var overlay: Bool { status != nil || request != nil || result != nil || issue != nil }
 
-    init() {
-        if let data = UserDefaults.standard.data(forKey: historyKey),
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: historyKey),
            let records = try? JSONDecoder().decode([Record].self, from: data) {
             history = records
         }
@@ -118,8 +120,10 @@ final class Model: ObservableObject {
     }
 
     func add(_ urls: [URL]) {
-        guard !busy else { return }
-        for url in urls where url.isFileURL && !files.contains(url) { files.append(url) }
+        guard !busy, !urls.isEmpty else { return }
+        var seen = Set(files)
+        let additions = urls.filter { $0.isFileURL && seen.insert($0).inserted }
+        if !additions.isEmpty { files.append(contentsOf: additions) }
     }
 
     func pick() {
@@ -226,6 +230,6 @@ final class Model: ObservableObject {
     }
 
     private func saveHistory() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(history), forKey: historyKey)
+        defaults.set(try? JSONEncoder().encode(history), forKey: historyKey)
     }
 }
