@@ -159,10 +159,12 @@ final class TCPWire: Wire, @unchecked Sendable {
     private var greeting: Data?
 
     // Network.framework may race multiple addresses for one Bonjour name.
-    // Only the winning connection will carry a BoltTransfer greeting.
+    // Only admit a valid greeting and replay its original bytes to Session.
     func prepareIncoming() throws {
         _ = try start()
-        greeting = try read(.hello)
+        let data = try read(.hello)
+        _ = try Hello.decode(data)
+        greeting = data
     }
 
     init(_ connection: NWConnection, interface: NWInterface) {
