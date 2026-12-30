@@ -69,12 +69,12 @@ final class StagedIntegrityTests: XCTestCase {
     private func rejectChange(_ entries: [Entry], on frame: Frame = .verified, after count: Int = 1,
                               change: @escaping (URL) throws -> Void) throws -> URL {
         let manifest = Manifest(entries: entries)
-        let destination = try Destination(manifest, in: root)
+        let payload = try Destination(manifest, in: root).payload
         let sender = Sender(manifest, bytes: bytes)
         var changed = false
         sender.mutate = { current, verified in
             if current == frame && verified == count {
-                try change(destination.payload)
+                try change(payload)
                 changed = true
             }
         }
@@ -83,8 +83,9 @@ final class StagedIntegrityTests: XCTestCase {
         XCTAssertEqual(sender.verified, count == 0 ? 0 : manifest.files.count)
         XCTAssertTrue(sender.sent.contains(.failure))
         XCTAssertFalse(sender.sent.contains(.done))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [destination.stage.lastPathComponent])
-        return destination.payload
+        let stageName = payload.deletingLastPathComponent().lastPathComponent
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [stageName])
+        return payload
     }
 
     func testSameSizeReplacementAfterVerification() throws {

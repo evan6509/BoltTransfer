@@ -251,6 +251,8 @@ final class Destination {
     let payload: URL
     let single: Bool
     let offsets: [String: Int64]
+    private let stageLock: (handle: FileHandle, identity: FileIdentity)
+    private weak var writer: FileHandle?
     private let directories: [(url: URL, identity: FileIdentity)]
     private var verified = [String: (version: StagedVersion, digest: Data)]()
 
@@ -264,11 +266,23 @@ final class Destination {
         self.payload = payload
         let single = manifest.roots.count == 1
         self.single = single
-        var offsets: [String: Int64] = [:]
+        let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+            .volumeAvailableCapacity.map(Int64.init)
+        func requireSpace(_ needed: Int64) throws {
+            guard let available, available >= needed else {
+                throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
+            }
+        }
+        // Reject an undersized fresh destination before creating its lock directory.
+        let existing = try Self.folderIdentity(stage) != nil
         var needed = manifest.total
+        if !existing { try requireSpace(needed) }
+        let stageLock = try Self.lockStage(stage)
+        self.stageLock = stageLock
+        var offsets: [String: Int64] = [:]
         // Inspect existing partials without creating anything. Manifest validation
         // puts parents before children, so check each folder before looking below it.
-        if try Self.folderIdentity(stage) != nil, try single || Self.folderIdentity(payload) != nil {
+        if existing, try single || Self.folderIdentity(payload) != nil {
             for entry in manifest.entries {
                 let target = Self.location(entry, payload: payload, single: single)
                 if entry.directory {
@@ -287,18 +301,39 @@ final class Destination {
             }
         }
         self.offsets = offsets
-        let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
-            .volumeAvailableCapacity.map(Int64.init)
-        guard let available, available >= needed else {
-            throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
-        }
-        var directories = [(stage, try Self.ensureFolder(stage))]
+        try requireSpace(needed)
+        var directories = [(stage, stageLock.identity)]
         if !single { directories.append((payload, try Self.ensureFolder(payload))) }
         for entry in manifest.entries where entry.directory {
             let target = Self.location(entry, payload: payload, single: single)
             directories.append((target, try Self.ensureFolder(target)))
         }
         self.directories = directories
+    }
+
+    // Lock the directory itself before inspecting or creating any payload.
+    // Closing the descriptor (including on failed init or process exit) releases it.
+    private static func lockStage(_ url: URL) throws -> (handle: FileHandle, identity: FileIdentity) {
+        let identity = try ensureFolder(url)
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK
+        let fd = Darwin.open(url.path, flags)
+        guard fd >= 0 else {
+            if errno == EWOULDBLOCK {
+                throw BoltError("Another session is already receiving these files here. Wait for it to finish and retry.")
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let lock = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, FileIdentity(info) == identity, try folderIdentity(url) == identity else {
+            throw BoltError("A staging folder was replaced.")
+        }
+        return (lock, identity)
+    }
+
+    deinit {
+        // A retained writer must never outlive our exclusive access to its stage.
+        try? writer?.close()
     }
 
     private static func allocatedBytes(_ info: stat) -> Int64? {
@@ -335,6 +370,10 @@ final class Destination {
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
+        try writer?.close()
+        guard try Self.folderIdentity(stage) == stageLock.identity else {
+            throw BoltError("A staging folder was replaced.")
+        }
         let (handle, info) = try openFile(Self.location(item, payload: payload, single: single), writing: true)
         let offset = try handle.seekToEnd()
         guard info.st_size == offsets[item.path, default: 0], offset == info.st_size else {
@@ -348,6 +387,7 @@ final class Destination {
                 throw BoltError("The destination disk is full.")
             }
         }
+        writer = handle
         return handle
     }
 
@@ -423,6 +463,8 @@ final class Destination {
     }
 
     func publish(rehash: (FileHandle, Entry) throws -> Data) throws -> URL {
+        defer { withExtendedLifetime(stageLock) {} }
+        try writer?.close()
         let name = single ? manifest.entries[0].path : "BoltTransfer Files"
         let isDirectory = !single || manifest.entries[0].directory
         for index in 1...10000 {

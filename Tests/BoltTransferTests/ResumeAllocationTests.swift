@@ -45,14 +45,14 @@ final class ResumeAllocationTests: XCTestCase {
     func testTightCapacityCountsOnlyMissingBlocksEvenAtZeroEOF() throws {
         let item = Entry(path: "movie", size: 8 * mib, directory: false, modified: 1)
         let manifest = Manifest(entries: [item])
-        let initial = try Destination(manifest, in: root, capacity: item.size)
-        try Data().write(to: initial.payload)
-        let file = try FileHandle(forWritingTo: initial.payload)
+        let payload = try Destination(manifest, in: root, capacity: item.size).payload
+        try Data().write(to: payload)
+        let file = try FileHandle(forWritingTo: payload)
         var request = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE,
                                fst_offset: 0, fst_length: 3 * mib, fst_bytesalloc: 0)
         let result = fcntl(file.fileDescriptor, F_PREALLOCATE, &request)
         try file.close()
-        let reserved = try allocated(initial.payload)
+        let reserved = try allocated(payload)
         try XCTSkipUnless(result == 0 && reserved > 0 && reserved < item.size,
                           "Temporary volume did not retain a partial reservation.")
 
@@ -60,32 +60,34 @@ final class ResumeAllocationTests: XCTestCase {
         XCTAssertThrowsError(try Destination(manifest, in: root, capacity: needed - 1)) {
             XCTAssertTrue($0.localizedDescription.contains("Insufficient free space"))
         }
-        XCTAssertEqual(try allocated(initial.payload), reserved)
-        let resumed = try Destination(manifest, in: root, capacity: needed)
-        XCTAssertEqual(resumed.offsets[item.path], 0)
-        let writer = try resumed.partial(item)
-        XCTAssertEqual(try writer.seekToEnd(), 0)
-        try writer.write(contentsOf: Data([42]))
-        try writer.close()
-        XCTAssertEqual(try allocated(initial.payload), item.size)
+        XCTAssertEqual(try allocated(payload), reserved)
+        do {
+            let resumed = try Destination(manifest, in: root, capacity: needed)
+            XCTAssertEqual(resumed.offsets[item.path], 0)
+            let writer = try resumed.partial(item)
+            XCTAssertEqual(try writer.seekToEnd(), 0)
+            try writer.write(contentsOf: Data([42]))
+            try writer.close()
+        }
+        XCTAssertEqual(try allocated(payload), item.size)
         let retry = try Destination(manifest, in: root, capacity: 0)
         XCTAssertEqual(retry.offsets[item.path], 1)
         let reopened = try retry.partial(item)
         XCTAssertEqual(try reopened.offset(), 1)
         try reopened.close()
-        XCTAssertEqual(try allocated(initial.payload), item.size)
-        XCTAssertEqual(try Data(contentsOf: initial.payload), Data([42]))
+        XCTAssertEqual(try allocated(payload), item.size)
+        XCTAssertEqual(try Data(contentsOf: payload), Data([42]))
     }
 
     func testSparseCheckpointRequiresOnlyUnwrittenSuffix() throws {
         let item = Entry(path: "sparse", size: 8 * mib, directory: false, modified: 1)
         let manifest = Manifest(entries: [item])
-        let initial = try Destination(manifest, in: root, capacity: item.size)
-        try Data().write(to: initial.payload)
-        let file = try FileHandle(forWritingTo: initial.payload)
+        let payload = try Destination(manifest, in: root, capacity: item.size).payload
+        try Data().write(to: payload)
+        let file = try FileHandle(forWritingTo: payload)
         try file.truncate(atOffset: UInt64(6 * mib))
         try file.close()
-        let bytes = try allocated(initial.payload)
+        let bytes = try allocated(payload)
         try XCTSkipUnless(bytes < 6 * mib, "Temporary volume did not create a sparse file.")
 
         XCTAssertThrowsError(try Destination(manifest, in: root, capacity: 2 * mib - 1))
@@ -95,7 +97,7 @@ final class ResumeAllocationTests: XCTestCase {
             let writer = try destination.partial(item)
             XCTAssertEqual(try writer.offset(), UInt64(6 * mib))
             try writer.close()
-            XCTAssertEqual(try allocated(initial.payload), bytes)
+            XCTAssertEqual(try allocated(payload), bytes)
         }
     }
 
@@ -103,8 +105,8 @@ final class ResumeAllocationTests: XCTestCase {
         let first = Entry(path: "first", size: 1, directory: false, modified: 1)
         let second = Entry(path: "second", size: mib, directory: false, modified: 1)
         let manifest = Manifest(entries: [first, second])
-        let destination = try Destination(manifest, in: root, capacity: manifest.total)
-        try Data([1]).write(to: destination.payload.appendingPathComponent(first.path))
+        let payload = try Destination(manifest, in: root, capacity: manifest.total).payload
+        try Data([1]).write(to: payload.appendingPathComponent(first.path))
         XCTAssertThrowsError(try Destination(manifest, in: root, capacity: second.size - 1))
         XCTAssertNoThrow(try Destination(manifest, in: root, capacity: second.size))
     }
