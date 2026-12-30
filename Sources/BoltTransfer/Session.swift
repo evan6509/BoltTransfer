@@ -110,14 +110,15 @@ final class Session {
             }
             update(Status(label: "Waiting for file list…"))
             let offer: Offer = try wire.get(.offer)
-            try offer.manifest.validate()
+            try offer.manifest.validate(check: wire.check)
             guard try offer.id == offer.manifest.transferID() else { throw BoltError("File list mismatch.") }
+            try wire.check()
             guard case .save(let folder) = ask(.receive(name: peer, manifest: offer.manifest)) else {
                 throw BoltError("Transfer declined.")
             }
             try wire.check()
             update(Status(label: "Checking destination…"))
-            let destination = try Destination(offer.manifest, in: folder)
+            let destination = try Destination(offer.manifest, in: folder, check: wire.check)
             try wire.signal(.accept)
             return try transfer(offer.manifest, selection: nil, destination: destination)
         } catch {
@@ -145,8 +146,12 @@ final class Session {
         var result: URL?
         if let destination {
             result = try destination.publish()
-            try wire.signal(.done)
-            try? wire.expect(.receipt)
+            do {
+                try wire.signal(.done)
+                try wire.expect(.receipt)
+            } catch {
+                // The exclusive rename committed the transfer, even if cancellation closed the wire.
+            }
         } else {
             try wire.expect(.done)
             try wire.signal(.receipt)
@@ -209,10 +214,13 @@ final class Session {
         }
         if let began { activeTime += now - began }
         let expected = try wire.read(.digest)
+        try wire.check()
         try file.synchronize()
+        try wire.check()
         try file.seek(toOffset: 0)
         var hash = SHA256()
         try hashBytes(file, count: item.size, hash: &hash, label: "Verifying SHA-256…", detail: item.path)
+        try wire.check()
         guard Data(hash.finalize()) == expected else {
             try file.truncate(atOffset: 0)
             throw BoltError("SHA-256 verification failed. Retry to resend the damaged file.")

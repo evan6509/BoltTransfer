@@ -25,7 +25,7 @@ struct Manifest: Codable, Equatable {
         return SHA256.hash(data: try encoder.encode(self)).map { String(format: "%02x", $0) }.joined()
     }
 
-    func validate() throws {
+    func validate(check: () throws -> Void = {}) throws {
         guard !entries.isEmpty, entries.count <= Self.maxEntries else {
             throw BoltError("Select between 1 and 50,000 files and folders.")
         }
@@ -33,6 +33,7 @@ struct Manifest: Codable, Equatable {
         var directories = Set<String>()
         var bytes: Int64 = 0
         for item in entries {
+            try check()
             let parts = item.path.components(separatedBy: "/")
             guard item.path.utf8.count <= 900, parts.count <= 64,
                   parts.allSatisfy(Self.safeName), item.size >= 0, item.size <= Int64.max - bytes,
@@ -139,9 +140,11 @@ struct Destination {
     let payload: URL
     let single: Bool
     let offsets: [String: Int64]
+    private let check: () throws -> Void
 
-    init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil) throws {
-        try manifest.validate()
+    init(_ manifest: Manifest, in folder: URL, capacity: Int64? = nil, check: @escaping () throws -> Void = {}) throws {
+        try manifest.validate(check: check)
+        self.check = check
         self.manifest = manifest
         self.folder = folder.resolvingSymlinksInPath()
         let stage = self.folder.appendingPathComponent(".bolttransfer-" + (try manifest.transferID()) + ".partial")
@@ -150,10 +153,15 @@ struct Destination {
         self.payload = payload
         let single = manifest.roots.count == 1
         self.single = single
+        try check()
         try Self.ensureFolder(stage)
-        if !single { try Self.ensureFolder(payload) }
+        if !single {
+            try check()
+            try Self.ensureFolder(payload)
+        }
         var offsets: [String: Int64] = [:]
         for entry in manifest.entries {
+            try check()
             let target = Self.location(entry, payload: payload, single: single)
             if entry.directory {
                 try Self.ensureFolder(target)
@@ -169,6 +177,7 @@ struct Destination {
             }
         }
         self.offsets = offsets
+        try check()
         let needed = manifest.total - offsets.values.reduce(0, +)
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
             .volumeAvailableCapacity.map(Int64.init)
@@ -192,6 +201,7 @@ struct Destination {
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
+        try check()
         let handle = try openFile(Self.location(item, payload: payload, single: single), writing: true)
         let offset = try handle.seekToEnd()
         guard offset == UInt64(offsets[item.path, default: 0]) else {
@@ -199,6 +209,7 @@ struct Destination {
         }
         let remaining = item.size - Int64(offset)
         if remaining > 0 {
+            try check()
             // Reserve blocks where the volume supports it. Never extend EOF
             // until bytes arrive, because EOF is the restart checkpoint.
             var allocation = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE,
@@ -210,24 +221,61 @@ struct Destination {
         return handle
     }
 
-    func publish() throws -> URL {
-        let name = single ? manifest.entries[0].path : "BoltTransfer Files"
-        let isDirectory = !single || manifest.entries[0].directory
-        if isDirectory {
-            let actual = try FileManager.default.subpathsOfDirectory(atPath: payload.path)
-            let expected = manifest.entries.dropFirst(single ? 1 : 0).map {
-                $0.path.split(separator: "/").dropFirst(single ? 1 : 0).joined(separator: "/")
+    private func validatePayload() throws {
+        let unexpected = BoltError("Unexpected files were found in the staging folder.")
+        var expected = Set<String>()
+        var directories = [payload]
+        for item in manifest.entries.dropFirst(single ? 1 : 0) {
+            try check()
+            let url = Self.location(item, payload: payload, single: single)
+            guard expected.insert(url.path).inserted else { throw unexpected }
+            if item.directory { directories.append(url) }
+        }
+
+        // Read one name at a time so even a single wide folder can be interrupted.
+        // Only descend into directories listed in the manifest.
+        for url in directories {
+            try check()
+            let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard let directory = fdopendir(fd) else {
+                let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                Darwin.close(fd)
+                throw error
             }
-            guard Set(actual) == Set(expected) else {
-                throw BoltError("Unexpected files were found in the staging folder.")
+            defer { closedir(directory) }
+            let prefix = url.path + "/"
+            while true {
+                errno = 0
+                guard let entry = readdir(directory) else {
+                    if errno != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                    break
+                }
+                let length = Int(entry.pointee.d_namlen)
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                    String(bytes: $0.prefix(length), encoding: .utf8)
+                }
+                guard let name else { throw unexpected }
+                if name == "." || name == ".." { continue }
+                try check()
+                guard expected.remove(prefix + name) != nil else { throw unexpected }
             }
         }
+        guard expected.isEmpty else { throw unexpected }
+    }
+
+    func publish() throws -> URL {
+        try check()
+        let name = single ? manifest.entries[0].path : "BoltTransfer Files"
+        let isDirectory = !single || manifest.entries[0].directory
+        if isDirectory { try validatePayload() }
         let ext = isDirectory ? "" : (name as NSString).pathExtension
         let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
         for index in 1...10000 {
             let suffix = index == 1 ? "" : " \(index)"
             let filename = stem + suffix + (ext.isEmpty ? "" : "." + ext)
             let url = folder.appendingPathComponent(filename)
+            try check()
             if renamex_np(payload.path, url.path, UInt32(RENAME_EXCL)) == 0 {
                 _ = rmdir(stage.path)
                 return url
