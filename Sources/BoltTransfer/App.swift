@@ -212,7 +212,7 @@ struct Workspace: View {
                 ScrollView {
                     LazyVStack(spacing: 7) {
                         ForEach(link.peers) { peer in
-                            let selected = model.recipient == .selected(peer.id)
+                            let selected = model.selectedID == peer.id
                             Button { model.recipient = .selected(peer.id) } label: {
                                 HStack(spacing: 13) {
                                     Image(systemName: "laptopcomputer").font(.title)

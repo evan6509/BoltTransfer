@@ -22,6 +22,23 @@ enum Page: String, CaseIterable, Identifiable {
     }
 }
 
+enum RecipientSelection: Equatable {
+    case awaitingDiscovery
+    case unselected
+    case selected(Peer.ID)
+
+    mutating func update(for peers: [Peer]) {
+        // Only the first nonempty discovery can choose a recipient. Keep its ID across outages.
+        guard self == .awaitingDiscovery, !peers.isEmpty else { return }
+        self = peers.count == 1 ? .selected(peers[0].id) : .unselected
+    }
+
+    var id: Peer.ID? {
+        guard case .selected(let id) = self else { return nil }
+        return id
+    }
+}
+
 func sizeText(_ count: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
 }
@@ -55,23 +72,6 @@ struct Record: Identifiable, Codable {
     var summary: String { "\(sizeText(bytes)) · \(speedText(rate)) · \(durationText(elapsed))" }
 }
 
-enum RecipientSelection: Equatable {
-    case awaitingDiscovery
-    case unselected
-    case selected(Peer.ID)
-
-    mutating func update(for peers: [Peer]) {
-        // Only the first nonempty discovery can choose a recipient. Keep its ID across outages.
-        guard self == .awaitingDiscovery, !peers.isEmpty else { return }
-        self = peers.count == 1 ? .selected(peers[0].id) : .unselected
-    }
-
-    func resolve(in peers: [Peer]) -> Peer? {
-        guard case .selected(let id) = self else { return nil }
-        return peers.first { $0.id == id }
-    }
-}
-
 private final class Prompt {
     let semaphore = DispatchSemaphore(value: 0)
     var answer: Decision = .deny
@@ -86,6 +86,7 @@ final class Model: ObservableObject {
     @Published var page = Page.send
     @Published var files = [URL]()
     @Published var recipient = RecipientSelection.awaitingDiscovery
+    var selectedID: Peer.ID? { recipient.id }
     @Published var receiving = true
     @Published var request: Request?
     @Published var status: Status?
@@ -98,7 +99,7 @@ final class Model: ObservableObject {
     private var cancelled = false
     private let historyKey = "transferHistory.v1"
     var busy: Bool { active != nil }
-    var selected: Peer? { recipient.resolve(in: discovery.peers) }
+    var selected: Peer? { discovery.peers.first { $0.id == selectedID } }
     var overlay: Bool { status != nil || request != nil || result != nil || issue != nil }
 
     init() {

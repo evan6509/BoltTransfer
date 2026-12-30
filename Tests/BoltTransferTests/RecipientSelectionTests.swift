@@ -9,7 +9,7 @@ final class RecipientSelectionTests: XCTestCase {
 
     private func refresh(_ peers: [Peer]) -> Peer? {
         selection.update(for: peers)
-        return selection.resolve(in: peers)
+        return peers.first { $0.id == selection.id }
     }
 
     func testInitialSolePeerIsSelectedAfterEmptyDiscovery() {
@@ -28,6 +28,7 @@ final class RecipientSelectionTests: XCTestCase {
         selection = .selected(a.id)
         XCTAssertEqual(refresh([b, a]), a)
         XCTAssertNil(refresh([b]))
+        XCTAssertEqual(selection.id, a.id)
         selection = .selected(b.id)
         XCTAssertEqual(refresh([b, a]), b)
     }
@@ -40,6 +41,7 @@ final class RecipientSelectionTests: XCTestCase {
     func testEmptyRefreshDoesNotResetSelection() {
         XCTAssertEqual(refresh([a]), a)
         XCTAssertNil(refresh([]))
+        XCTAssertEqual(selection.id, a.id)
         XCTAssertNil(refresh([b]))
         XCTAssertEqual(refresh([b, a]), a)
     }
