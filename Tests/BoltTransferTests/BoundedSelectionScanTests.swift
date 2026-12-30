@@ -38,6 +38,15 @@ final class BoundedSelectionScanTests: XCTestCase {
         XCTAssertThrowsError(try Selection.scan(roots)) { self.assertLimit($0) }
     }
 
+    func testSiblingDirectoriesCanEachReachTheDepthLimit() throws {
+        for name in ["a", "b"] {
+            var leaf = root.appendingPathComponent(name)
+            for _ in 2..<64 { leaf.appendPathComponent("d") }
+            try FileManager.default.createDirectory(at: leaf, withIntermediateDirectories: true)
+        }
+        XCTAssertEqual(try Selection.scan([root]).manifest.entries.count, 1 + 2 * 63)
+    }
+
     func testWideDirectoryStopsDuringEnumerationAndHonorsCancellation() throws {
         var emptyChecks = 0
         _ = try Selection.scan([root]) { emptyChecks += 1 }
@@ -75,7 +84,10 @@ final class BoundedSelectionScanTests: XCTestCase {
             "Sample.app/Contents/B %20.txt", "Sample.app/z", "z"
         ])
         XCTAssertEqual(try Selection.scan([package, other]).manifest, selection.manifest)
-        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(selection.urls["Sample.app/Contents/B %20.txt"])), Data([1]))
+        let item = try XCTUnwrap(selection.manifest.files.first { $0.path == "Sample.app/Contents/B %20.txt" })
+        let file = try selection.source(item)
+        defer { try? file.close() }
+        XCTAssertEqual(try file.readToEnd(), Data([1]))
 
         // Both z entries must already be reserved while enumerating Contents.
         try FileManager.default.createSymbolicLink(at: contents.appendingPathComponent(".a"), withDestinationURL: root)

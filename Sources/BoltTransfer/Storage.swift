@@ -11,9 +11,9 @@ struct Entry: Codable, Equatable {
 
 struct Manifest: Codable, Equatable {
     let entries: [Entry]
-    static let maxEntries = 50_000
     static let maxComponents = 64
     static let maxPathBytes = 900
+    static let maxEntries = 50_000
     var roots: [Entry] { entries.filter { !$0.path.contains("/") } }
     var files: [Entry] { entries.filter { !$0.directory } }
     var total: Int64 { entries.reduce(0) { $0 + $1.size } }
@@ -72,9 +72,10 @@ struct Selection {
         guard roots.count <= limit else { throw tooLarge }
         // Reserve entries on discovery, including roots and siblings still waiting to be visited.
         var remaining = limit - roots.count
+        var directoryDepth = 0
         var entries = [Entry]()
         var urls = [String: URL]()
-        func add(_ url: URL, path: String, depth: Int) throws {
+        func add(_ url: URL, path: String) throws {
             try check()
             guard Manifest.safeName(url.lastPathComponent) else {
                 throw BoltError("This item has an unsupported name.")
@@ -90,24 +91,25 @@ struct Selection {
             entries.append(Entry(path: path, size: directory ? 0 : info.st_size, directory: directory,
                                  modified: modification(info)))
             if directory {
+                directoryDepth += 1
+                defer { directoryDepth -= 1 }
                 var names = [String]()
                 try forEachChild(of: url) { name in
                     try check()
-                    guard depth < Manifest.maxComponents, remaining > 0 else { throw tooLarge }
+                    guard directoryDepth < Manifest.maxComponents, remaining > 0 else { throw tooLarge }
                     remaining -= 1
                     names.append(name)
                 }
                 names.sort()
                 for name in names {
-                    try add(url.appendingPathComponent(name, isDirectory: false),
-                            path: path + "/" + name, depth: depth + 1)
+                    try add(url.appendingPathComponent(name, isDirectory: false), path: path + "/" + name)
                 }
             } else {
                 urls[path] = url
             }
         }
         for url in roots.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            try add(url, path: url.lastPathComponent, depth: 1)
+            try add(url, path: url.lastPathComponent)
         }
         let manifest = Manifest(entries: entries)
         try manifest.validate()
