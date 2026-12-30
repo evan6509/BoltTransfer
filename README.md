@@ -16,6 +16,8 @@ Thunderbolt is the default at launch. For optional Ethernet, explicitly select *
 
 Cancel on either Mac or reconnect after a disconnect. Resend the same unchanged selection and choose the same destination folder. Pairing and approval are required again. The receiver announces the saved length of each partial file and the sender rehashes its prefix before continuing. If a SHA-256 digest differs, that partial is reset and the next attempt resends it. Originals remain on the sender.
 
+Version 1 sends no progress messages while hashing. When waiting for a resumed transfer to start, a file to verify or the receiver to recheck files before publication, BoltTransfer allows 15 minutes to 24 hours based on the bytes to hash at 32 MiB/s. You can still cancel on either Mac. Update both Macs for long transfers because older builds still time out after 15 minutes of silence.
+
 Incomplete transfers occupy space inside hidden `.bolttransfer-<id>.partial` directories in the selected destination. If you no longer want to resume, use Command-Shift-Period in Finder to see hidden items and remove only the corresponding partial directory while the app is idle. Clearing history does not delete files or partials. The last 100 completed transfers and tests are stored locally in app preferences, including device names and received paths.
 
 ## Build and check

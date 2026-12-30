@@ -23,12 +23,12 @@ final class ConsentLifecycleTests: XCTestCase {
             })
         }
         listener.start(queue: DispatchQueue(label: "ConsentTests.listener"))
-        let connection = NWConnection(host: "127.0.0.1", port: try port.wait(3),
+        let connection = NWConnection(host: "127.0.0.1", port: try port.wait(until: .now() + 3),
                                       using: SecureLink.parameters(interface: interface))
         let client = TCPWire(connection, interface: interface)
         defer { client.cancel() }
         _ = try client.start()
-        let receiver = try server.wait(3)
+        let receiver = try server.wait(until: .now() + 3)
         defer { receiver.cancel() }
         try body(client, receiver)
     }

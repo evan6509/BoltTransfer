@@ -101,7 +101,7 @@ final class Prompt {
                 if self.pending { present() }
             }
             defer { DispatchQueue.main.async(execute: dismiss) }
-            return try answer.wait(180, timeoutMessage: "Approval timed out.")
+            return try answer.wait(until: .now() + 180, timeoutMessage: "Approval timed out.")
         }
     }
 }

@@ -179,7 +179,8 @@ final class Session {
         } else {
             do {
                 try wire.check()
-                try wire.expect(.done)
+                // Publication can require rehashing every file on volumes without write generations.
+                try wire.expect(.done, afterHashing: total)
             } catch {
                 if error is PeerFailure { throw error }
                 throw DeliveryUnconfirmed()
@@ -219,7 +220,7 @@ final class Session {
         try selection.verifySource(file, item)
         try wire.send(.digest, Data(hash.finalize()))
         update(Status(label: "Verifying on \(peer)…", completed: completed + item.size, total: total, detail: item.path))
-        try wire.expect(.verified)
+        try wire.expect(.verified, afterHashing: item.size)
     }
 
     private func receiveFile(_ item: Entry, destination: Destination, completed: Int64, total: Int64) throws {
@@ -231,12 +232,15 @@ final class Session {
         if offset > 0 {
             update(Status(label: "Resuming…", completed: completed + offset, total: total, detail: item.path))
         }
-        // Version 1 has no signal between the sender hashing the prefix and sending the first block.
+        // Only the first frame follows the sender's prefix hash. With a full
+        // checkpoint that's the digest, with no intervening payload.
+        var prefixToHash = offset
         let began = now
         var position = offset
         while position < item.size {
             try autoreleasepool {
-                let block = try wire.read(.payload)
+                let block = try wire.read(.payload, afterHashing: prefixToHash)
+                prefixToHash = 0
                 guard !block.isEmpty, block.count <= item.size - position else { throw BoltError("Invalid data length.") }
                 try file.write(contentsOf: block)
                 position += Int64(block.count)
@@ -244,7 +248,7 @@ final class Session {
             report("Receiving", completed + position, total, began, item.path)
         }
         if offset < item.size { activeTime += now - began }
-        let expected = try wire.read(.digest)
+        let expected = try wire.read(.digest, afterHashing: prefixToHash)
         try destination.verify(file, item: item, expected: expected, digest: stagedDigest)
         try wire.signal(.verified)
     }
