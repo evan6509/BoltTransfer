@@ -89,6 +89,7 @@ final class Discovery: ObservableObject {
     @Published private(set) var ready = false
     var incoming: ((TCPWire) -> Void)?
     var disconnected: (() -> Void)?
+    private let environment: Environment
     private let monitor = NWPathMonitor()
     private let wired = NWPathMonitor(requiredInterfaceType: .wiredEthernet)
     private var browser: NWBrowser?
@@ -96,49 +97,74 @@ final class Discovery: ObservableObject {
     private var timer: Timer?
     private var pending: [UUID: TCPWire] = [:]
 
+    struct Environment {
+        var interfaces: (Route, [NWPathMonitor]) -> (configured: Bool, available: [NWInterface]) = { route, monitors in
+            let bridges = route == .thunderbolt ? Hardware.bridges() : []
+            let interfaces = route == .thunderbolt
+                ? bridges.compactMap { Hardware.activeInterface(named: $0) }
+                : monitors.flatMap { $0.currentPath.availableInterfaces }
+            let available = Hardware.candidates(route, interfaces: interfaces, verifiedBridges: bridges)
+            return (route == .ethernet || !bridges.isEmpty, available)
+        }
+        var makeListener: (NWParameters) throws -> NWListener = { try NWListener(using: $0) }
+        var startListener: (NWListener) -> Void = { $0.start(queue: .main) }
+        var startBrowser: (NWBrowser) -> Void = { $0.start(queue: .main) }
+    }
+
+    init(environment: Environment = Environment()) {
+        self.environment = environment
+    }
+
     func start() {
         guard timer == nil else { return }
         for source in [monitor, wired] {
             source.pathUpdateHandler = { [weak self] _ in self?.refresh() }
             source.start(queue: .main)
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.refresh() }
+        timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            self?.refresh(retryFailed: true)
+        }
         refresh()
     }
 
-    private func refresh() {
-        let bridges = route == .thunderbolt ? Hardware.bridges() : []
-        let interfaces = route == .thunderbolt
-            ? bridges.compactMap { Hardware.activeInterface(named: $0) }
-            : [wired, monitor].flatMap { $0.currentPath.availableInterfaces }
-        let available = Hardware.candidates(route, interfaces: interfaces, verifiedBridges: bridges)
-        let configured = route == .ethernet || !bridges.isEmpty
+    func refresh(retryFailed: Bool = false) {
+        let (configured, available) = environment.interfaces(route, [wired, monitor])
         if configured != self.configured { self.configured = configured }
-        if let active, available.contains(active) { return }
-        if active != nil { stop() }
-        guard let interface = available.first else { return }
-        active = interface
+        if let active, !available.contains(active) { stop() }
+
+        // Only the four-second poll retries on the same link. Path updates can
+        // arrive in bursts, and Network.framework recovers .waiting in place.
+        if active != nil && !retryFailed { return }
+        guard let interface = active ?? available.first else { return }
+        if active == nil { active = interface }
+        if listener == nil { startListener(on: interface) }
+        if browser == nil { startBrowser(on: interface) }
+    }
+
+    private func startListener(on interface: NWInterface) {
         do {
             let parameters = SecureLink.parameters(interface: interface, identity: try SecureLink.identity())
-            let listener = try NWListener(using: parameters)
+            let listener = try environment.makeListener(parameters)
             self.listener = listener
             let record = NWTXTRecord(["v": "1", "id": id, "name": name, "mode": "tcp-tls-1"])
             listener.service = NWListener.Service(name: "Bolt-" + String(id.prefix(12)), type: Self.service,
                                                   domain: nil, txtRecord: record)
             listener.stateUpdateHandler = { [weak self, weak listener] state in
-                guard let self, self.listener === listener else { return }
+                guard let self, let listener, self.listener === listener else { return }
                 switch state {
                 case .ready:
                     self.ready = true
                     self.listenerIssue = nil
                 case .failed(let error), .waiting(let error):
+                    if case .failed = state { self.stopListener() }
                     self.ready = false
                     self.listenerIssue = error.localizedDescription
                 default: break
                 }
             }
             listener.newConnectionHandler = { [weak self, weak listener] connection in
-                guard let self, self.listener === listener, self.active == interface, self.pending.count < 4 else {
+                guard let self, let listener, self.listener === listener,
+                      self.active == interface, self.pending.count < 4 else {
                     connection.cancel()
                     return
                 }
@@ -154,41 +180,44 @@ final class Discovery: ObservableObject {
                     }
                 }
             }
-            listener.start(queue: .main)
-
-            let browseParameters = NWParameters()
-            browseParameters.requiredInterface = interface
-            browseParameters.prohibitedInterfaceTypes = [.wifi, .cellular]
-            browseParameters.includePeerToPeer = false
-            let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.service, domain: nil), using: browseParameters)
-            self.browser = browser
-            browser.stateUpdateHandler = { [weak self, weak browser] state in
-                guard let self, self.browser === browser else { return }
-                switch state {
-                case .ready: self.browserIssue = nil
-                case .failed(let error), .waiting(let error):
-                    self.peers = []
-                    self.browserIssue = error.localizedDescription
-                default: break
-                }
-            }
-            browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
-                guard let self, self.browser === browser else { return }
-                var seen = Set<String>()
-                self.peers = results.compactMap { result -> Peer? in
-                    guard result.interfaces.contains(interface),
-                          case .bonjour(let record) = result.metadata else { return nil }
-                    let txt = record.dictionary
-                    guard txt["v"] == "1", txt["mode"] == "tcp-tls-1",
-                          let id = txt["id"], id != self.id, UUID(uuidString: id) != nil,
-                          let name = txt["name"], Manifest.safeName(name), seen.insert(id).inserted else { return nil }
-                    return Peer(id: id, name: name, endpoint: result.endpoint)
-                }.sorted { $0.name < $1.name }
-            }
-            browser.start(queue: .main)
+            environment.startListener(listener)
         } catch {
             listenerIssue = error.localizedDescription
         }
+    }
+
+    private func startBrowser(on interface: NWInterface) {
+        let browseParameters = NWParameters()
+        browseParameters.requiredInterface = interface
+        browseParameters.prohibitedInterfaceTypes = [.wifi, .cellular]
+        browseParameters.includePeerToPeer = false
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.service, domain: nil), using: browseParameters)
+        self.browser = browser
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            guard let self, let browser, self.browser === browser else { return }
+            switch state {
+            case .ready: self.browserIssue = nil
+            case .failed(let error), .waiting(let error):
+                if case .failed = state { self.stopBrowser() }
+                self.peers = []
+                self.browserIssue = error.localizedDescription
+            default: break
+            }
+        }
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            guard let self, let browser, self.browser === browser else { return }
+            var seen = Set<String>()
+            self.peers = results.compactMap { result -> Peer? in
+                guard result.interfaces.contains(interface),
+                      case .bonjour(let record) = result.metadata else { return nil }
+                let txt = record.dictionary
+                guard txt["v"] == "1", txt["mode"] == "tcp-tls-1",
+                      let id = txt["id"], id != self.id, UUID(uuidString: id) != nil,
+                      let name = txt["name"], Manifest.safeName(name), seen.insert(id).inserted else { return nil }
+                return Peer(id: id, name: name, endpoint: result.endpoint)
+            }.sorted { $0.name < $1.name }
+        }
+        environment.startBrowser(browser)
     }
 
     func connect(to peer: Peer) -> TCPWire? {
@@ -203,14 +232,24 @@ final class Discovery: ObservableObject {
         refresh()
     }
 
-    private func stop() {
-        disconnected?()
+    private func stopListener() {
+        listener?.cancel()
+        listener = nil
+        // Cancel only unfinished handshakes. The session owns any wire
+        // already handed off to an active transfer.
         pending.values.forEach { $0.cancel() }
         pending.removeAll()
-        listener?.cancel()
+    }
+
+    private func stopBrowser() {
         browser?.cancel()
-        listener = nil
         browser = nil
+    }
+
+    private func stop() {
+        disconnected?()
+        stopListener()
+        stopBrowser()
         active = nil
         peers = []
         browserIssue = nil
