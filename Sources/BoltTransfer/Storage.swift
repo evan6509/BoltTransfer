@@ -264,15 +264,17 @@ final class Destination {
         self.payload = payload
         let single = manifest.roots.count == 1
         self.single = single
-        var directories = [(stage, try Self.ensureFolder(stage))]
-        if !single { directories.append((payload, try Self.ensureFolder(payload))) }
         var offsets: [String: Int64] = [:]
         var needed = manifest.total
-        for entry in manifest.entries {
-            let target = Self.location(entry, payload: payload, single: single)
-            if entry.directory {
-                directories.append((target, try Self.ensureFolder(target)))
-            } else {
+        // Inspect existing partials without creating anything. Manifest validation
+        // puts parents before children, so check each folder before looking below it.
+        if try Self.folderIdentity(stage) != nil, try single || Self.folderIdentity(payload) != nil {
+            for entry in manifest.entries {
+                let target = Self.location(entry, payload: payload, single: single)
+                if entry.directory {
+                    _ = try Self.folderIdentity(target)
+                    continue
+                }
                 var info = stat()
                 if lstat(target.path, &info) == 0 {
                     guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
@@ -284,13 +286,19 @@ final class Destination {
                 }
             }
         }
-        self.directories = directories
         self.offsets = offsets
         let available = try capacity ?? self.folder.resourceValues(forKeys: [.volumeAvailableCapacityKey])
             .volumeAvailableCapacity.map(Int64.init)
         guard let available, available >= needed else {
             throw BoltError("Insufficient free space. Choose a disk with at least \(ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)) available.")
         }
+        var directories = [(stage, try Self.ensureFolder(stage))]
+        if !single { directories.append((payload, try Self.ensureFolder(payload))) }
+        for entry in manifest.entries where entry.directory {
+            let target = Self.location(entry, payload: payload, single: single)
+            directories.append((target, try Self.ensureFolder(target)))
+        }
+        self.directories = directories
     }
 
     private static func allocatedBytes(_ info: stat) -> Int64? {
@@ -307,18 +315,23 @@ final class Destination {
         return relative.isEmpty ? payload : payload.appendingPathComponent(relative)
     }
 
+    private static func folderIdentity(_ url: URL) throws -> FileIdentity? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
+              info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
+        return FileIdentity(info)
+    }
+
     private static func ensureFolder(_ url: URL) throws -> FileIdentity {
         if mkdir(url.path, 0o700) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        return try folderIdentity(url)
-    }
-
-    private static func folderIdentity(_ url: URL) throws -> FileIdentity {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(),
-              info.st_mode & 0o022 == 0 else { throw BoltError("An unsafe staging folder was found.") }
-        return FileIdentity(info)
+        guard let identity = try folderIdentity(url) else { throw POSIXError(.ENOENT) }
+        return identity
     }
 
     func partial(_ item: Entry) throws -> FileHandle {
