@@ -32,12 +32,13 @@ final class ResumedReceiveRateTests: XCTestCase {
             try wire.bytes.prefix(savedBytes).write(to: destination.payload)
         }
         var rates = [Double]()
-        let receiver = Session(wire: wire, name: "Receiver", uptime: { wire.time }, ask: {
+        let receiver = Session(wire: wire, name: "Receiver", ask: {
             if case .receive = $0 { return .save(inbox) }
             return .allow
         }, update: {
             if $0.label == "Receiving" { rates.append($0.rate) }
         })
+        receiver.uptime = { wire.time }
         let result = try receiver.run(.receive)
         XCTAssertEqual(result.resumed, Int64(savedBytes))
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(result.destination)), wire.bytes)

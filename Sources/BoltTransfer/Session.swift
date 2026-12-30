@@ -53,7 +53,6 @@ final class Session {
     static let testSize: Int64 = 1 << 30
     private let wire: Wire
     private let name: String
-    private let uptime: () -> TimeInterval
     private let ask: (Request) -> Decision
     private let update: (Status) -> Void
     private var peer = ""
@@ -61,13 +60,12 @@ final class Session {
     private var last: TimeInterval = 0
     private var activeTime: TimeInterval = 0
     private var resumed: Int64 = 0
+    var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var now: TimeInterval { uptime() }
 
-    init(wire: Wire, name: String, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         ask: @escaping (Request) -> Decision, update: @escaping (Status) -> Void) {
+    init(wire: Wire, name: String, ask: @escaping (Request) -> Decision, update: @escaping (Status) -> Void) {
         self.wire = wire
         self.name = name
-        self.uptime = uptime
         self.ask = ask
         self.update = update
     }
